@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from pymongo import DeleteMany, DeleteOne, InsertOne, ReplaceOne, UpdateMany, UpdateOne
 from pymongo.errors import InvalidOperation
 
 from pymongomulti import AsyncMultiMongoClient, MultiMongoClient
@@ -65,4 +66,27 @@ async def test_async_client_lifecycle_and_redaction() -> None:
     assert client.closed is True
     with pytest.raises(MultiMongoError):
         client.on("cluster_1")
+
+
+def test_bulk_write_validation_pymongo4_op_attributes() -> None:
+    with MultiMongoClient(
+        ["mongodb://localhost:27017/", "mongodb://localhost:27018/"]
+    ) as client:
+        col = client["db"]["col"]
+        col._validate_bulk_requests(
+            [
+                InsertOne({"_id": 1}),
+                UpdateOne({"_id": 1}, {"$set": {"a": 1}}),
+                UpdateMany({"k": "a"}, {"$inc": {"v": 1}}),
+                ReplaceOne({"_id": 2}, {"b": 2}),
+                DeleteOne({"_id": 3}),
+                DeleteMany({"k": "b"}),
+            ]
+        )
+        with pytest.raises(UnsupportedOperationError, match="upsert=True"):
+            col._validate_bulk_requests([UpdateOne({"_id": 1}, {"$set": {"a": 1}}, upsert=True)])
+        with pytest.raises(UnsupportedOperationError, match="sort"):
+            col._validate_bulk_requests(
+                [UpdateOne({"_id": 1}, {"$set": {"a": 1}}, sort={"_id": 1})]
+            )
 

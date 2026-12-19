@@ -1064,12 +1064,11 @@ class AsyncMultiCollection:
                 raise UnsupportedOperationError(
                     f"Unsupported bulk_write operation at index {idx}: {type(req).__name__}."
                 )
-            doc = cast("Any", req)._doc
             if isinstance(req, (UpdateOne, ReplaceOne, UpdateMany)):
-                self._validate_upsert_routing(doc["q"], upsert=bool(doc.get("upsert", False)))
+                self._validate_upsert_routing(req._filter, upsert=bool(req._upsert))
             if (
                 isinstance(req, (UpdateOne, ReplaceOne))
-                and doc.get("sort") is not None
+                and req._sort is not None
                 and len(self.client.cluster_ids) > 1
             ):
                 raise UnsupportedOperationError(
@@ -1091,23 +1090,22 @@ class AsyncMultiCollection:
 
         async def _exec_single(orig_idx: int, op: Any) -> None:
             nonlocal inserted_count, matched_count, modified_count, deleted_count, upserted_count
-            doc = cast("Any", op)._doc
             if isinstance(op, InsertOne):
                 r1 = await self.insert_one(
-                    doc, bypass_document_validation=bypass_document_validation, comment=comment
+                    op._doc, bypass_document_validation=bypass_document_validation, comment=comment
                 )
                 inserted_count += 1
                 cluster_results.setdefault(r1.cluster_id, []).append(r1.raw_result)
                 outcomes[r1.cluster_id] = WriteOutcome.SUCCEEDED
             elif isinstance(op, UpdateOne):
                 r2 = await self.update_one(
-                    doc["q"],
-                    doc["u"],
-                    upsert=bool(doc.get("upsert", False)),
-                    collation=doc.get("collation"),
-                    array_filters=doc.get("arrayFilters"),
-                    hint=doc.get("hint"),
-                    sort=doc.get("sort"),
+                    op._filter,
+                    op._doc,
+                    upsert=bool(op._upsert),
+                    collation=op._collation,
+                    array_filters=op._array_filters,
+                    hint=op._hint,
+                    sort=op._sort,
                     bypass_document_validation=bypass_document_validation,
                     let=let,
                     comment=comment,
@@ -1122,12 +1120,12 @@ class AsyncMultiCollection:
                     outcomes[cid] = WriteOutcome.SUCCEEDED
             elif isinstance(op, ReplaceOne):
                 r3 = await self.replace_one(
-                    doc["q"],
-                    doc["u"],
-                    upsert=bool(doc.get("upsert", False)),
-                    collation=doc.get("collation"),
-                    hint=doc.get("hint"),
-                    sort=doc.get("sort"),
+                    op._filter,
+                    op._doc,
+                    upsert=bool(op._upsert),
+                    collation=op._collation,
+                    hint=op._hint,
+                    sort=op._sort,
                     bypass_document_validation=bypass_document_validation,
                     let=let,
                     comment=comment,
@@ -1142,9 +1140,9 @@ class AsyncMultiCollection:
                     outcomes[cid] = WriteOutcome.SUCCEEDED
             elif isinstance(op, DeleteOne):
                 r4 = await self.delete_one(
-                    doc["q"],
-                    collation=doc.get("collation"),
-                    hint=doc.get("hint"),
+                    op._filter,
+                    collation=op._collation,
+                    hint=op._hint,
                     let=let,
                     comment=comment,
                 )
@@ -1154,12 +1152,12 @@ class AsyncMultiCollection:
                     outcomes[cid] = WriteOutcome.SUCCEEDED
             elif isinstance(op, UpdateMany):
                 r5 = await self.update_many(
-                    doc["q"],
-                    doc["u"],
-                    upsert=bool(doc.get("upsert", False)),
-                    array_filters=doc.get("arrayFilters"),
-                    collation=doc.get("collation"),
-                    hint=doc.get("hint"),
+                    op._filter,
+                    op._doc,
+                    upsert=bool(op._upsert),
+                    array_filters=op._array_filters,
+                    collation=op._collation,
+                    hint=op._hint,
                     bypass_document_validation=bypass_document_validation,
                     let=let,
                     comment=comment,
@@ -1174,9 +1172,9 @@ class AsyncMultiCollection:
                     outcomes[cid] = WriteOutcome.SUCCEEDED
             elif isinstance(op, DeleteMany):
                 r6 = await self.delete_many(
-                    doc["q"],
-                    collation=doc.get("collation"),
-                    hint=doc.get("hint"),
+                    op._filter,
+                    collation=op._collation,
+                    hint=op._hint,
                     let=let,
                     comment=comment,
                 )
