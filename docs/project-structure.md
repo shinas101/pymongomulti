@@ -55,6 +55,7 @@ Detailed overview of every folder and file in `pymongomulti`.
 | --- | --- |
 | `src/pymongomulti/__init__.py` | Public package entry point exporting `MultiMongoClient`, `AsyncMultiMongoClient`, databases, collections, cursors, `TrackedDocument`, result classes, exceptions, and `redact_uri`. |
 | `src/pymongomulti/py.typed` | PEP 561 marker indicating the package ships inline type annotations. |
+| `src/pymongomulti/_helpers.py` | Shared internal helpers for session rejection, BSON value deduplication, upsert/bulk validation, `BulkWriteError` index remapping, and read/write outcome aggregation. |
 | `src/pymongomulti/config.py` | Parses list/dict/`ClusterConfig` inputs (`parse_clusters`), validates URIs with `pymongo.uri_parser.parse_uri`, detects duplicate cluster names/endpoints, redacts credentials (`redact_uri`, `redact_text`), and separates `WRAPPER_OPTION_KEYS` (`MultiClientOptions`) from PyMongo kwargs. |
 | `src/pymongomulti/errors.py` | Exception hierarchy (`MultiMongoError`, `ConfigurationError`, `ClusterConnectionError`, `RoutingError`, `PartialReadError`, `PartialWriteError`, `AmbiguousWriteError`, `UnsupportedOperationError`) plus `WriteOutcome` (`SUCCEEDED`, `FAILED`, `UNATTEMPTED`, `UNKNOWN`) and `ClusterFailure`. |
 | `src/pymongomulti/document.py` | `TrackedDocument` (`dict` subclass storing `.source` in `__slots__` outside BSON keys), `wrap_document()`, and `unwrap_document()`. |

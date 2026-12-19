@@ -1,14 +1,49 @@
-"""Exception hierarchy and failure outcome types for PyMongoMulti."""
+"""Exception hierarchy, failure outcome tracking, and safe error classification."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from pymongo.errors import (
+    AutoReconnect,
+    BulkWriteError,
+    ConnectionFailure,
+    ExecutionTimeout,
+    NetworkTimeout,
+    OperationFailure,
+    WriteConcernError,
+)
+
+_URI_CREDS_RE = re.compile(r"(mongodb(?:\+srv)?://)([^/@\s]+)@")
+
+_AMBIGUOUS_ERRORS = (
+    ConnectionFailure,
+    AutoReconnect,
+    NetworkTimeout,
+    ExecutionTimeout,
+    WriteConcernError,
+)
+
+_QUOTA_PHRASES = (
+    "over your space quota",
+    "space quota",
+    "quota exceeded",
+    "no space left",
+    "disk full",
+    "writes are blocked",
+)
+
+
+def _redact(text: str) -> str:
+    """Mask ``user:pass@`` credentials inside MongoDB URIs."""
+    return _URI_CREDS_RE.sub(r"\1***:***@", text)
+
 
 class WriteOutcome(str, Enum):
-    """Outcome classification for a cluster participating in a write operation."""
+    """Per-cluster outcome for a distributed write operation."""
 
     SUCCEEDED = "succeeded"
     FAILED = "failed"
@@ -27,11 +62,16 @@ class ClusterFailure:
 
     def __post_init__(self) -> None:
         if not self.message:
-            object.__setattr__(self, "message", f"{type(self.error).__name__}: {self.error}")
+            object.__setattr__(
+                self, "message", _redact(f"{type(self.error).__name__}: {self.error}")
+            )
 
 
 class MultiMongoError(Exception):
-    """Base exception for all PyMongoMulti errors."""
+    """Base exception for all PyMongoMulti errors (always redacts URI credentials)."""
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(_redact(message))
 
 
 class ConfigurationError(MultiMongoError):
@@ -54,11 +94,11 @@ class ClusterConnectionError(MultiMongoError):
 
 
 class RoutingError(MultiMongoError):
-    """Raised when query or write routing cannot determine a valid destination."""
+    """Raised when read or write routing cannot select a valid destination."""
 
 
 class PartialReadError(MultiMongoError):
-    """Raised in strict mode when one or more clusters fail during a read operation."""
+    """Raised in ``strict`` mode (or when all clusters fail) during a read."""
 
     def __init__(
         self,
@@ -77,8 +117,8 @@ class PartialReadError(MultiMongoError):
 class PartialWriteError(MultiMongoError):
     """Raised when a distributed write fails on one or more clusters.
 
-    Preserves per-cluster outcomes (`SUCCEEDED`, `FAILED`, `UNATTEMPTED`, `UNKNOWN`)
-    and any partial result object without implying rollback of committed writes.
+    Preserves per-cluster ``outcomes`` (``SUCCEEDED``, ``FAILED``, ``UNATTEMPTED``,
+    ``UNKNOWN``) and any ``partial_result`` without implying rollback.
     """
 
     def __init__(
@@ -98,18 +138,21 @@ class PartialWriteError(MultiMongoError):
             dict(failures)
             if failures
             else {
-                cid: ClusterFailure(cluster_id=cid, error=err, outcome=self.outcomes.get(cid, WriteOutcome.FAILED))
+                cid: ClusterFailure(
+                    cluster_id=cid,
+                    error=err,
+                    outcome=self.outcomes.get(cid, WriteOutcome.FAILED),
+                )
                 for cid, err in self.errors.items()
             }
         )
 
 
 class AmbiguousWriteError(MultiMongoError):
-    """Raised when a single-document or sequential write has an ambiguous outcome.
+    """Raised when a write may or may not have been applied (e.g. network timeout).
 
-    For example, a network timeout or connection reset after sending a write where
-    the server may or may not have applied the mutation. Callers must not assume
-    the write did not happen and must not retry blindly on another cluster.
+    Callers must never assume the write failed and must not retry blindly on
+    another cluster.
     """
 
     def __init__(
@@ -125,10 +168,60 @@ class AmbiguousWriteError(MultiMongoError):
         self.cluster_id = cluster_id
         self.cause = cause
         self.operation = operation
-        self.outcomes: dict[str, WriteOutcome] = dict(outcomes) if outcomes else {
-            cluster_id: WriteOutcome.UNKNOWN
-        }
+        self.outcomes: dict[str, WriteOutcome] = (
+            dict(outcomes) if outcomes else {cluster_id: WriteOutcome.UNKNOWN}
+        )
 
 
 class UnsupportedOperationError(MultiMongoError):
-    """Raised when an operation or option combination has no safe distributed semantics."""
+    """Raised when an operation or option has no safe distributed semantics."""
+
+
+def is_ambiguous_error(exc: Exception) -> bool:
+    """Return ``True`` if ``exc`` leaves write application on the server uncertain."""
+    return isinstance(exc, _AMBIGUOUS_ERRORS)
+
+
+def classify_write_error(exc: Exception) -> WriteOutcome:
+    """Classify a write exception as ``UNKNOWN`` (ambiguous) or ``FAILED``."""
+    return WriteOutcome.UNKNOWN if is_ambiguous_error(exc) else WriteOutcome.FAILED
+
+
+def is_quota_exceeded_error(exc: Exception) -> bool:
+    """Return ``True`` if ``exc`` is a definite storage-quota / disk-full rejection."""
+    if isinstance(exc, BulkWriteError):
+        details = exc.details if isinstance(exc.details, dict) else {}
+        if details.get("nInserted", 0) > 0:
+            return False
+    if not isinstance(exc, OperationFailure):
+        return False
+    if exc.code in (14031, 12501, 16807):
+        return True
+    msg = str(exc).lower()
+    return any(phrase in msg for phrase in _QUOTA_PHRASES)
+
+
+def raise_sequential_write_error(
+    operation: str,
+    cluster_id: str,
+    exc: Exception,
+    outcomes: dict[str, WriteOutcome],
+    partial_result: Any = None,
+) -> None:
+    """Raise ``AmbiguousWriteError`` or ``PartialWriteError`` with consistent context."""
+    outcome = classify_write_error(exc)
+    outcomes[cluster_id] = outcome
+    if outcome == WriteOutcome.UNKNOWN:
+        raise AmbiguousWriteError(
+            f"{operation} on cluster {cluster_id!r} had an ambiguous outcome: {exc}",
+            cluster_id=cluster_id,
+            cause=exc,
+            operation=operation,
+            outcomes=outcomes,
+        ) from exc
+    raise PartialWriteError(
+        f"{operation} failed on cluster {cluster_id!r}: {exc}",
+        errors={cluster_id: exc},
+        outcomes=outcomes,
+        partial_result=partial_result,
+    ) from exc
