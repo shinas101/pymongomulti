@@ -9,11 +9,21 @@ from typing import TYPE_CHECKING, Any
 
 from pymongo.errors import InvalidOperation
 
+from pymongomulti.dedup import (
+    DeduplicationConfig,
+    DedupStrategy,
+    MissingKeyPolicy,
+    _SpillKeySet,
+    extract_dedup_key_bytes,
+    normalize_dedup_keys,
+    resolve_max_keys,
+)
 from pymongomulti.document import wrap_document
-from pymongomulti.errors import PartialReadError, UnsupportedOperationError
+from pymongomulti.errors import MultiMongoError, PartialReadError, UnsupportedOperationError
 from pymongomulti.merge import (
     BSONSortKey,
     SortSpec,
+    build_collator,
     extract_sort_key,
     normalize_sort_spec,
     prepare_sort_projection,
@@ -70,6 +80,9 @@ class AsyncMultiCursor:
         self._max_time_ms = max_time_ms
         self._collation = dict(collation) if collation is not None else None
         self._extra_kwargs = dict(kwargs)
+        self._dedup_config: DeduplicationConfig | None = (
+            DeduplicationConfig(keys=("_id",)) if collection.client.options.deduplicate else None
+        )
 
         self._started = False
         self._closed = False
@@ -140,8 +153,30 @@ class AsyncMultiCursor:
         self._max_time_ms = max_time_ms
         return self
 
+    def deduplicate(
+        self,
+        key: str | Sequence[str] = "_id",
+        strategy: DedupStrategy = "first",
+        *,
+        missing: MissingKeyPolicy = "include",
+        max_keys: int | None = None,
+        memory_limit_mb: float | None = None,
+        disk_spill: bool = False,
+    ) -> AsyncMultiCursor:
+        """Enable global deduplication across clusters before global ``skip`` and ``limit``."""
+        self._check_not_started()
+        self._dedup_config = DeduplicationConfig(
+            keys=normalize_dedup_keys(key),
+            strategy=strategy,
+            missing=missing,
+            max_keys=max_keys,
+            memory_limit_mb=memory_limit_mb,
+            disk_spill=disk_spill,
+        )
+        return self
+
     def clone(self) -> AsyncMultiCursor:
-        return AsyncMultiCursor(
+        cloned = AsyncMultiCursor(
             self._collection,
             filter=self._filter,
             projection=self._projection,
@@ -154,6 +189,8 @@ class AsyncMultiCursor:
             collation=self._collation,
             **self._extra_kwargs,
         )
+        cloned._dedup_config = self._dedup_config
+        return cloned
 
     async def rewind(self) -> AsyncMultiCursor:
         await self._close_underlying()
@@ -183,14 +220,10 @@ class AsyncMultiCursor:
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         await self.close()
 
-    def _validate_collation(self, cluster_count: int) -> None:
+    def _validate_collation(self, cluster_count: int) -> Any | None:
         if self._collation is not None and self._sort_spec is not None and cluster_count > 1:
-            locale = self._collation.get("locale")
-            if locale and locale != "simple":
-                raise UnsupportedOperationError(
-                    f"Non-simple collation ({locale!r}) with distributed sort across "
-                    "multiple clusters is not supported."
-                )
+            return build_collator(self._collation)
+        return None
 
     def _build_cluster_cursor(
         self,
@@ -206,7 +239,7 @@ class AsyncMultiCursor:
         )
         if self._sort_spec is not None:
             cur = cur.sort(list(self._sort_spec))
-        if self._limit > 0:
+        if self._limit > 0 and self._dedup_config is None:
             cur = cur.limit(self._skip + self._limit)
         if self._batch_size > 0:
             cur = cur.batch_size(self._batch_size)
@@ -224,8 +257,13 @@ class AsyncMultiCursor:
             collection=self._collection.name,
             filter=self._filter,
         )
-        self._validate_collation(len(targets))
-        adjusted_proj, injected = prepare_sort_projection(self._projection, self._sort_spec)
+        collator = self._validate_collation(len(targets))
+        needed_fields = list(self._sort_spec or ())
+        if self._dedup_config is not None:
+            needed_fields.extend((k, 1) for k in self._dedup_config.keys)
+        adjusted_proj, injected = prepare_sort_projection(
+            self._projection, tuple(needed_fields) if needed_fields else None
+        )
         track = self._collection.client.options.track_source
 
         for cid in targets:
@@ -246,23 +284,12 @@ class AsyncMultiCursor:
                 errors=self._errors,
             )
 
-        try:
+        async def _raw_merged_stream() -> AsyncIterator[Any]:
             if self._sort_spec is None:
-                skipped = 0
-                yielded = 0
                 for cid, cur in list(self._cursors.items()):
                     try:
                         async for doc in cur:
-                            wrapped = wrap_document(doc, cid, track_source=track)
-                            if injected:
-                                strip_injected_fields(wrapped, injected)
-                            if skipped < self._skip:
-                                skipped += 1
-                                continue
-                            yield wrapped
-                            yielded += 1
-                            if self._limit > 0 and yielded >= self._limit:
-                                return
+                            yield wrap_document(doc, cid, track_source=track)
                     except Exception as exc:
                         self._errors[cid] = exc
                         if self._collection.client.options.failure_policy == "strict":
@@ -271,57 +298,105 @@ class AsyncMultiCursor:
                                 f"Async cursor iteration failed on cluster {cid!r}: {exc}",
                                 errors=self._errors,
                             ) from exc
-            else:
-                sort_spec = self._sort_spec
-                cluster_list = list(self._cursors.items())
-                heap: list[tuple[BSONSortKey, int, int, Any]] = []
-                seq = 0
+                return
 
-                async def _next_doc(c_idx: int) -> Any:
-                    cid, cur = cluster_list[c_idx]
-                    try:
-                        doc = await cur.__anext__()
-                        return wrap_document(doc, cid, track_source=track)
-                    except StopAsyncIteration:
-                        return None
-                    except Exception as exc:
-                        self._errors[cid] = exc
-                        if self._collection.client.options.failure_policy == "strict":
-                            await self.close()
-                            raise PartialReadError(
-                                f"Async cursor iteration failed on cluster {cid!r}: {exc}",
-                                errors=self._errors,
-                            ) from exc
-                        return None
+            sort_spec = self._sort_spec
+            cluster_list = list(self._cursors.items())
+            heap: list[tuple[BSONSortKey, int, int, Any]] = []
+            seq = 0
 
-                first_docs = await asyncio.gather(
-                    *(_next_doc(i) for i in range(len(cluster_list)))
-                )
-                for idx, doc in enumerate(first_docs):
-                    if doc is not None:
-                        key = extract_sort_key(doc, sort_spec)
-                        heapq.heappush(heap, (key, idx, seq, doc))
-                        seq += 1
+            async def _next_doc(c_idx: int) -> Any:
+                cid, cur = cluster_list[c_idx]
+                try:
+                    doc = await cur.__anext__()
+                    return wrap_document(doc, cid, track_source=track)
+                except StopAsyncIteration:
+                    return None
+                except Exception as exc:
+                    self._errors[cid] = exc
+                    if self._collection.client.options.failure_policy == "strict":
+                        await self.close()
+                        raise PartialReadError(
+                            f"Async cursor iteration failed on cluster {cid!r}: {exc}",
+                            errors=self._errors,
+                        ) from exc
+                    return None
 
-                skipped = 0
-                yielded = 0
-                while heap:
-                    _k, idx, _s, doc = heapq.heappop(heap)
-                    nxt = await _next_doc(idx)
-                    if nxt is not None:
-                        nxt_key = extract_sort_key(nxt, sort_spec)
-                        heapq.heappush(heap, (nxt_key, idx, seq, nxt))
-                        seq += 1
+            first_docs = await asyncio.gather(
+                *(_next_doc(i) for i in range(len(cluster_list)))
+            )
+            for idx, doc in enumerate(first_docs):
+                if doc is not None:
+                    key = extract_sort_key(doc, sort_spec, collator=collator)
+                    heapq.heappush(heap, (key, idx, seq, doc))
+                    seq += 1
 
-                    if skipped < self._skip:
-                        skipped += 1
-                        continue
-                    if injected:
-                        strip_injected_fields(doc, injected)
+            while heap:
+                _k, idx, _s, doc = heapq.heappop(heap)
+                nxt = await _next_doc(idx)
+                if nxt is not None:
+                    nxt_key = extract_sort_key(nxt, sort_spec, collator=collator)
+                    heapq.heappush(heap, (nxt_key, idx, seq, nxt))
+                    seq += 1
+                yield doc
+
+        async def _dedup_async_stream(stream: AsyncIterator[Any]) -> AsyncIterator[Any]:
+            cfg = self._dedup_config
+            if cfg is None:
+                async for doc in stream:
                     yield doc
-                    yielded += 1
-                    if self._limit > 0 and yielded >= self._limit:
-                        return
+                return
+            from pymongo.errors import DuplicateKeyError
+
+            max_keys = resolve_max_keys(cfg)
+            if cfg.strategy == "last":
+                seen_docs: dict[bytes, Any] = {}
+                passthrough: list[Any] = []
+                async for doc in stream:
+                    key_bytes = extract_dedup_key_bytes(doc, cfg.keys, cfg.missing)
+                    if key_bytes is None:
+                        passthrough.append(doc)
+                        continue
+                    if key_bytes not in seen_docs and max_keys is not None and len(seen_docs) >= max_keys:
+                        raise MultiMongoError(
+                            f"Deduplication strategy 'last' exceeded max_keys={max_keys}."
+                        )
+                    seen_docs[key_bytes] = doc
+                for doc in passthrough:
+                    yield doc
+                for doc in seen_docs.values():
+                    yield doc
+                return
+
+            seen = _SpillKeySet(max_keys, cfg.disk_spill)
+            try:
+                async for doc in stream:
+                    key_bytes = extract_dedup_key_bytes(doc, cfg.keys, cfg.missing)
+                    if key_bytes is None:
+                        yield doc
+                        continue
+                    if seen.add_if_absent(key_bytes):
+                        yield doc
+                    elif cfg.strategy == "error":
+                        raise DuplicateKeyError(
+                            f"Duplicate document encountered for deduplication key(s) {cfg.keys!r}."
+                        )
+            finally:
+                seen.close()
+
+        try:
+            skipped = 0
+            yielded = 0
+            async for doc in _dedup_async_stream(_raw_merged_stream()):
+                if skipped < self._skip:
+                    skipped += 1
+                    continue
+                if injected:
+                    strip_injected_fields(doc, injected)
+                yield doc
+                yielded += 1
+                if self._limit > 0 and yielded >= self._limit:
+                    return
         finally:
             self._exhausted = True
             await self._close_underlying()

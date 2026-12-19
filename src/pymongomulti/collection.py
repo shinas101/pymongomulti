@@ -26,10 +26,19 @@ from pymongomulti._helpers import (
     validate_bulk_requests,
     validate_upsert_routing,
 )
-from pymongomulti.aggregate import plan_aggregation, reduce_aggregation_results
+from pymongomulti.aggregate import (
+    explain_aggregation,
+    plan_aggregation,
+    reduce_aggregation_results,
+)
+from pymongomulti.aggregate_ops import execute_coordinator_stages
+from pymongomulti.coordinator import compute_key_hash
 from pymongomulti.document import wrap_document
 from pymongomulti.errors import (
     AmbiguousWriteError,
+    ConsistencyError,
+    CoordinatorUnavailableError,
+    GlobalDuplicateKeyError,
     PartialReadError,
     PartialWriteError,
     UnsupportedOperationError,
@@ -46,6 +55,12 @@ from pymongomulti.results import (
     MultiInsertManyResult,
     MultiInsertOneResult,
     MultiUpdateResult,
+)
+from pymongomulti.search import (
+    RankingStrategy,
+    build_atlas_search_stage,
+    collect_search_outcomes,
+    fuse_search_results,
 )
 
 if TYPE_CHECKING:
@@ -98,9 +113,18 @@ class MultiCollection:
         """Return the native ``pymongo.collection.Collection`` for ``cluster_id``."""
         return self._database.on(cluster_id)[self._name]
 
-    def _ensure_acknowledged_writes(self, cluster_ids: Sequence[str]) -> None:
+    def _ensure_acknowledged_writes(
+        self, cluster_ids: Sequence[str], *, allow_opt_in: bool = False
+    ) -> None:
         for cid in cluster_ids:
             if not self.on(cid).write_concern.acknowledged:
+                if (
+                    allow_opt_in
+                    and self.client.options.allow_unacknowledged
+                    and not self.client.options.global_unique
+                    and self.client.coordinator is None
+                ):
+                    continue
                 raise UnsupportedOperationError(
                     f"Unacknowledged write concern on cluster {cid!r} is not supported "
                     "for coordinated distributed writes."
@@ -357,7 +381,28 @@ class MultiCollection:
         """Insert a single document, automatically failing over if a cluster is full."""
         self.client._ensure_open()
         reject_session(session)
-        failover = self.client.options.failover_on_full
+        coord = self.client.coordinator
+        doc_copy = dict(document)
+
+        # Ensure _id is known upfront when coordinator tracks ownership or global uniqueness.
+        if coord is not None and "_id" not in doc_copy:
+            from bson import ObjectId
+
+            doc_copy["_id"] = ObjectId()
+
+        active_unique_indexes: list[dict[str, Any]] = []
+        if coord is not None:
+            active_unique_indexes = coord.list_unique_indexes(self.full_name)
+            if self.client.options.global_unique and not any(
+                idx.get("index_name") == "_id_" for idx in active_unique_indexes
+            ):
+                active_unique_indexes.append({"index_name": "_id_", "keys": ["_id"]})
+
+        failover = (
+            self.client.options.failover_on_full
+            and not active_unique_indexes
+            and self.client.options.replication_factor == 1
+        )
         cooldown = self.client.options.full_cluster_cooldown
         attempted: set[str] = set()
         errors: dict[str, Exception] = {}
@@ -368,16 +413,73 @@ class MultiCollection:
                 operation="insert_one",
                 database=self._database.name,
                 collection=self._name,
-                document=document,
+                document=doc_copy,
                 exclude=frozenset(attempted),
             )
             attempted.add(target)
+
+            op_id: str | None = None
+            reserved: list[tuple[str, str]] = []
+            doc_id_hash = ""
+            if coord is not None and active_unique_indexes:
+                import hashlib
+
+                from pymongomulti.strategies.write import normalize_hash_key
+
+                doc_id_hash = hashlib.sha256(normalize_hash_key(doc_copy["_id"])).hexdigest()
+                op_id = coord.start_operation(
+                    "insert_one", self.full_name, {"cluster_id": target, "doc_id_hash": doc_id_hash}
+                )
+                try:
+                    for idx_meta in active_unique_indexes:
+                        idx_name = idx_meta["index_name"]
+                        khash = compute_key_hash(doc_copy, idx_meta["keys"])
+                        if khash is not None:
+                            coord.reserve_unique_key(
+                                namespace=self.full_name,
+                                index_name=idx_name,
+                                key_hash=khash,
+                                doc_id_hash=doc_id_hash,
+                                cluster_id=target,
+                                op_id=op_id,
+                            )
+                            reserved.append((idx_name, khash))
+                except Exception:
+                    for idx_name, khash in reserved:
+                        coord.release_reserved_key(
+                            namespace=self.full_name,
+                            index_name=idx_name,
+                            key_hash=khash,
+                            op_id=op_id,
+                        )
+                    coord.update_operation(op_id, "ABORTED")
+                    raise
+
             try:
                 res = self.on(target).insert_one(
-                    dict(document),
+                    doc_copy,
                     bypass_document_validation=bypass_document_validation,
                     comment=comment,
                 )
+                if coord is not None and op_id is not None:
+                    for idx_name, khash in reserved:
+                        coord.mark_unique_key_written(
+                            namespace=self.full_name,
+                            index_name=idx_name,
+                            key_hash=khash,
+                            op_id=op_id,
+                        )
+                        coord.commit_unique_key(
+                            namespace=self.full_name,
+                            index_name=idx_name,
+                            key_hash=khash,
+                            op_id=op_id,
+                        )
+                    coord.record_owner(self.full_name, res.inserted_id, target)
+                    coord.update_operation(op_id, "COMMITTED")
+                elif coord is not None:
+                    coord.record_owner(self.full_name, res.inserted_id, target)
+
                 return MultiInsertOneResult(
                     inserted_id=res.inserted_id,
                     acknowledged=res.acknowledged,
@@ -386,12 +488,23 @@ class MultiCollection:
                 )
             except Exception as exc:
                 if is_ambiguous_error(exc):
+                    if coord is not None and op_id is not None:
+                        coord.update_operation(op_id, "AMBIGUOUS", error=str(exc))
                     raise AmbiguousWriteError(
                         f"insert_one on cluster {target!r} had an ambiguous outcome: {exc}",
                         cluster_id=target,
                         cause=exc,
                         operation="insert_one",
                     ) from exc
+                if coord is not None and op_id is not None:
+                    for idx_name, khash in reserved:
+                        coord.release_reserved_key(
+                            namespace=self.full_name,
+                            index_name=idx_name,
+                            key_hash=khash,
+                            op_id=op_id,
+                        )
+                    coord.update_operation(op_id, "FAILED", error=str(exc))
                 errors[target] = exc
                 outcomes[target] = WriteOutcome.FAILED
                 if failover and is_quota_exceeded_error(exc):
@@ -537,14 +650,35 @@ class MultiCollection:
         self.client._ensure_open()
         reject_session(kwargs.get("session"))
         if sort is not None and len(self.client.cluster_ids) > 1:
-            raise UnsupportedOperationError(
-                f"{operation} with sort across multiple clusters cannot guarantee global sort order; "
-                "use collection.on(cluster_id)."
+            if self.client.coordinator is None:
+                raise UnsupportedOperationError(
+                    f"{operation} with sort across multiple clusters cannot guarantee global sort order; "
+                    "use collection.on(cluster_id) or configure coordinator_uri."
+                )
+            return self._optimistic_sorted_update(
+                operation=operation,
+                filter=filter,
+                payload=payload,
+                upsert=upsert,
+                sort=sort,
+                kwargs=kwargs,
             )
 
-        scoped = validate_upsert_routing(
-            self.client.router, self._database.name, self._name, filter, upsert=upsert
-        )
+        if upsert and self.client.coordinator is not None and len(self.client.cluster_ids) > 1:
+            existing = self.find_one(filter)
+            if existing is not None and existing.source:
+                scoped: str | None = existing.source
+            else:
+                scoped = self.client.router.select_insert_cluster(
+                    operation=operation,
+                    database=self._database.name,
+                    collection=self._name,
+                    document=filter,
+                )
+        else:
+            scoped = validate_upsert_routing(
+                self.client.router, self._database.name, self._name, filter, upsert=upsert
+            )
         targets = (scoped,) if scoped is not None else self.client.cluster_ids
         self._ensure_acknowledged_writes(targets)
 
@@ -593,6 +727,87 @@ class MultiCollection:
             raw_results=raw_results,
             outcomes=outcomes,
             is_partial=False,
+        )
+
+    def _optimistic_sorted_update(
+        self,
+        *,
+        operation: str,
+        filter: Mapping[str, Any],
+        payload: Any,
+        upsert: bool,
+        sort: Any,
+        kwargs: dict[str, Any],
+        max_retries: int = 3,
+    ) -> MultiUpdateResult:
+        """Optimistic sorted single-document mutation across clusters.
+
+        Selects the global BSON winner across clusters, applies a conditional
+        mutation on the owning cluster matching ``_id`` + ``filter``, and retries
+        if the candidate was concurrently modified.
+        """
+        sort_spec = normalize_sort_spec(sort)
+        for _ in range(max_retries):
+            outcomes = self._run_read(
+                self.client.cluster_ids,
+                lambda cid: self.on(cid).find_one(filter, sort=list(sort_spec)),
+            )
+            successes, errors, _ = collect_read_results(
+                operation, self.client.cluster_ids, outcomes, "strict"
+            )
+            if errors:
+                first_cid = next(iter(errors))
+                raise_sequential_write_error(operation, first_cid, errors[first_cid], {})
+            candidates = [(cid, doc) for cid, doc in successes if doc is not None]
+            if not candidates:
+                if upsert:
+                    target = self.client.router.select_insert_cluster(
+                        operation=operation,
+                        database=self._database.name,
+                        collection=self._name,
+                        document=filter,
+                    )
+                    col = self.on(target)
+                    res = (
+                        col.update_one(filter, payload, upsert=True, **kwargs)
+                        if operation == "update_one"
+                        else col.replace_one(filter, payload, upsert=True, **kwargs)
+                    )
+                    return MultiUpdateResult(
+                        acknowledged=res.acknowledged,
+                        _matched_count=res.matched_count,
+                        _modified_count=res.modified_count,
+                        _upserted_id=res.upserted_id,
+                        upserted_ids={target: res.upserted_id} if res.upserted_id is not None else {},
+                        raw_results={target: res},
+                        outcomes={target: WriteOutcome.SUCCEEDED},
+                        is_partial=False,
+                    )
+                return MultiUpdateResult(
+                    acknowledged=True, _matched_count=0, _modified_count=0, is_partial=False
+                )
+
+            win_cid, win_doc = min(
+                candidates, key=lambda item: extract_sort_key(item[1], sort_spec)
+            )
+            cond_filter = {"$and": [dict(filter), {"_id": win_doc["_id"]}]}
+            col = self.on(win_cid)
+            res = (
+                col.update_one(cond_filter, payload, upsert=False, **kwargs)
+                if operation == "update_one"
+                else col.replace_one(cond_filter, payload, upsert=False, **kwargs)
+            )
+            if res.matched_count > 0:
+                return MultiUpdateResult(
+                    acknowledged=res.acknowledged,
+                    _matched_count=res.matched_count,
+                    _modified_count=res.modified_count,
+                    raw_results={win_cid: res},
+                    outcomes={win_cid: WriteOutcome.SUCCEEDED},
+                    is_partial=False,
+                )
+        raise ConsistencyError(
+            f"{operation} with sort failed after {max_retries} optimistic retries due to concurrent modification."
         )
 
     def update_one(
@@ -786,14 +1001,35 @@ class MultiCollection:
         self.client._ensure_open()
         reject_session(kwargs.get("session"))
         if sort is not None and len(self.client.cluster_ids) > 1:
-            raise UnsupportedOperationError(
-                f"{operation} with sort across multiple clusters cannot guarantee global sort order; "
-                "use collection.on(cluster_id)."
+            if self.client.coordinator is None:
+                raise UnsupportedOperationError(
+                    f"{operation} with sort across multiple clusters cannot guarantee global sort order; "
+                    "use collection.on(cluster_id) or configure coordinator_uri."
+                )
+            return self._optimistic_sorted_update(
+                operation=operation,
+                filter=filter,
+                payload=payload,
+                upsert=upsert,
+                sort=sort,
+                kwargs=kwargs,
             )
 
-        scoped = validate_upsert_routing(
-            self.client.router, self._database.name, self._name, filter, upsert=upsert
-        )
+        if upsert and self.client.coordinator is not None and len(self.client.cluster_ids) > 1:
+            existing = self.find_one(filter)
+            if existing is not None and existing.source:
+                scoped: str | None = existing.source
+            else:
+                scoped = self.client.router.select_insert_cluster(
+                    operation=operation,
+                    database=self._database.name,
+                    collection=self._name,
+                    document=filter,
+                )
+        else:
+            scoped = validate_upsert_routing(
+                self.client.router, self._database.name, self._name, filter, upsert=upsert
+            )
         targets = (scoped,) if scoped is not None else self.client.cluster_ids
         self._ensure_acknowledged_writes(targets)
 
@@ -1149,10 +1385,83 @@ class MultiCollection:
             errors=errors, outcomes=outcomes, is_partial=False,
         )
 
-    def create_index(self, keys: Any, session: Any = None, comment: Any = None, **kwargs: Any) -> str:
-        """Create an index on all configured clusters."""
+    def create_index(
+        self,
+        keys: Any,
+        session: Any = None,
+        comment: Any = None,
+        *,
+        global_unique: bool = False,
+        **kwargs: Any,
+    ) -> str:
+        """Create an index on all clusters, optionally enforcing global uniqueness."""
         self.client._ensure_open()
         reject_session(session)
+
+        if global_unique:
+            if not kwargs.get("unique", False):
+                raise UnsupportedOperationError(
+                    "global_unique=True requires unique=True on create_index()."
+                )
+            for bad_opt in ("sparse", "partialFilterExpression", "collation"):
+                if kwargs.get(bad_opt):
+                    raise UnsupportedOperationError(
+                        f"global_unique=True does not support {bad_opt!r} indexes."
+                    )
+            coord = self.client.coordinator
+            if coord is None:
+                raise CoordinatorUnavailableError(
+                    "global_unique=True requires MultiMongoClient(coordinator_uri=...)."
+                )
+            key_fields = (
+                [keys]
+                if isinstance(keys, str)
+                else [k for k, _ in keys]
+            )
+            index_name = kwargs.get("name") or "_".join(f"{k}_1" for k in key_fields)
+
+            # Validate existing data across all clusters before enabling the global index.
+            seen_hashes: dict[str, tuple[str, Any]] = {}
+            for cid in self.client.cluster_ids:
+                for doc in self.on(cid).find({}):
+                    khash = compute_key_hash(doc, key_fields)
+                    if khash is None:
+                        continue
+                    if khash in seen_hashes:
+                        raise GlobalDuplicateKeyError(
+                            f"Cannot enable global unique index {index_name!r}: duplicate key exists across clusters."
+                        )
+                    seen_hashes[khash] = (cid, doc.get("_id"))
+
+            res = self._run_all_clusters(
+                "create_index", lambda cid: self.on(cid).create_index(keys, comment=comment, **kwargs)
+            )
+            actual_name = str(res[self.client.cluster_ids[0]][0])
+            coord.register_unique_index(self.full_name, actual_name, key_fields)
+
+            import hashlib
+
+            from pymongomulti.strategies.write import normalize_hash_key
+
+            for khash, (cid, doc_id) in seen_hashes.items():
+                doc_id_hash = hashlib.sha256(normalize_hash_key(doc_id)).hexdigest()
+                op_id = f"backfill_{actual_name}_{khash[:12]}"
+                coord.reserve_unique_key(
+                    namespace=self.full_name,
+                    index_name=actual_name,
+                    key_hash=khash,
+                    doc_id_hash=doc_id_hash,
+                    cluster_id=cid,
+                    op_id=op_id,
+                )
+                coord.commit_unique_key(
+                    namespace=self.full_name,
+                    index_name=actual_name,
+                    key_hash=khash,
+                    op_id=op_id,
+                )
+            return actual_name
+
         res = self._run_all_clusters(
             "create_index", lambda cid: self.on(cid).create_index(keys, comment=comment, **kwargs)
         )
@@ -1237,12 +1546,31 @@ class MultiCollection:
             "drop_indexes", lambda cid: self.on(cid).drop_indexes(comment=comment, **kwargs)
         )
 
+    def explain_aggregate(
+        self,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        memory_limit_mb: float | None = None,
+        allowDiskUse: bool = False,  # noqa: N803
+    ) -> dict[str, Any]:
+        """Return the distributed query execution plan for ``pipeline``."""
+        self.client._ensure_open()
+        return explain_aggregation(
+            pipeline,
+            self.client.cluster_ids,
+            memory_limit_mb=memory_limit_mb,
+            allow_disk_use=allowDiskUse,
+        )
+
     def aggregate(
         self,
         pipeline: Sequence[Mapping[str, Any]],
         session: Any = None,
         let: Mapping[str, Any] | None = None,
         comment: Any = None,
+        *,
+        allowDiskUse: bool = False,  # noqa: N803
+        memory_limit_mb: float | None = None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         """Execute a validated distributed aggregation pipeline across queried clusters."""
@@ -1255,15 +1583,115 @@ class MultiCollection:
         outcomes = self._run_read(
             targets,
             lambda cid: list(
-                self.on(cid).aggregate(plan.cluster_pipeline, let=let, comment=comment, **kwargs)
+                self.on(cid).aggregate(
+                    plan.cluster_pipeline,
+                    let=let,
+                    comment=comment,
+                    allowDiskUse=allowDiskUse,
+                    **kwargs,
+                )
             ),
         )
         successes, errors, succeeded = collect_read_results(
             "aggregate", targets, outcomes, self.client.options.failure_policy
         )
-        reduced = reduce_aggregation_results(plan, [docs for _, docs in successes])
+        per_cluster_docs = [docs for _, docs in successes]
+        for union in plan.unions:
+            union_docs = self._database[union.collection].aggregate(
+                union.pipeline,
+                let=let,
+                comment=comment,
+                allowDiskUse=allowDiskUse,
+                memory_limit_mb=memory_limit_mb,
+                **kwargs,
+            )
+            per_cluster_docs.append(union_docs)
+        reduced = reduce_aggregation_results(plan, per_cluster_docs)
+        if plan.coordinator_stages:
+            reduced = execute_coordinator_stages(
+                reduced,
+                plan.coordinator_stages,
+                self._database,
+                memory_limit_mb=memory_limit_mb,
+                allow_disk_use=allowDiskUse,
+            )
         check_read_errors("aggregate", errors, succeeded, self.client.options.failure_policy, reduced)
         return reduced
+
+    def atlas_search(
+        self,
+        query_or_spec: str | Mapping[str, Any],
+        *,
+        index: str = "default",
+        path: str | Sequence[str] | Mapping[str, Any] | None = None,
+        limit: int = 20,
+        skip: int = 0,
+        ranking: RankingStrategy = "rrf",
+        rrf_k: int = 60,
+        allow_missing_index: bool = True,
+        post_filter: Mapping[str, Any] | None = None,
+    ) -> list[Any]:
+        """Run federated Atlas ``$search`` across clusters and fuse hits (RRF or raw score).
+
+        Note: Independent Atlas Search clusters score documents against their own
+        local corpus, so results are not equivalent to a single global search index.
+        """
+        self.client._ensure_open()
+        search_stage = build_atlas_search_stage(query_or_spec, index=index, path=path)
+        candidate_limit = max(limit + skip, 20)
+        pipeline: list[dict[str, Any]] = [search_stage]
+        if post_filter:
+            pipeline.append({"$match": dict(post_filter)})
+        pipeline.extend(
+            [
+                {"$set": {"_search_score": {"$meta": "searchScore"}}},
+                {"$limit": candidate_limit},
+            ]
+        )
+
+        targets = self.client.router.select_read_clusters(
+            operation="atlas_search", database=self._database.name, collection=self._name
+        )
+        outcomes = self._run_read(targets, lambda cid: list(self.on(cid).aggregate(pipeline)))
+        per_cluster = collect_search_outcomes(
+            targets,
+            outcomes,
+            allow_missing_index=allow_missing_index,
+            failure_policy=self.client.options.failure_policy,
+        )
+        return fuse_search_results(
+            per_cluster,
+            ranking=ranking,
+            rrf_k=rrf_k,
+            skip=skip,
+            limit=limit,
+            track_source=self.client.options.track_source,
+        )
+
+    def watch(
+        self,
+        pipeline: Sequence[Mapping[str, Any]] | None = None,
+        full_document: str | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        max_await_time_ms: int | None = None,
+        batch_size: int | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Open a multiplexed change stream for this collection across all clusters."""
+        from pymongomulti.changestream import MultiChangeStream
+
+        self.client._ensure_open()
+        return MultiChangeStream(
+            {cid: self.on(cid).watch for cid in self.client.cluster_ids},
+            pipeline=pipeline,
+            full_document=full_document,
+            resume_after=resume_after,
+            max_await_time_ms=max_await_time_ms,
+            batch_size=batch_size,
+            failure_policy=self.client.options.failure_policy,
+            track_source=self.client.options.track_source,
+            **kwargs,
+        )
 
     def __repr__(self) -> str:
         return f"MultiCollection(database={self._database!r}, name={self._name!r})"

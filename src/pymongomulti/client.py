@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 from typing import Any
 
 from pymongo import MongoClient
 
+from pymongomulti.changestream import MultiChangeStream
 from pymongomulti.config import (
     WRAPPER_OPTION_KEYS,
     ClusterConfig,
@@ -16,6 +18,7 @@ from pymongomulti.config import (
     parse_clusters,
     redact_text,
 )
+from pymongomulti.coordinator import DistributedCoordinator
 from pymongomulti.database import MultiDatabase
 from pymongomulti.errors import (
     ClusterConnectionError,
@@ -23,7 +26,12 @@ from pymongomulti.errors import (
     PartialReadError,
 )
 from pymongomulti.executor import BoundedExecutor
+from pymongomulti.metrics import MetricsRecorder
+from pymongomulti.partitions import PartitionManager
+from pymongomulti.rebalance import RebalanceManager, RebalanceStrategy
+from pymongomulti.replication import ReplicationManager
 from pymongomulti.router import ClusterRouter
+from pymongomulti.transactions import MultiSession, SagaTransaction
 
 
 class MultiMongoClient:
@@ -48,6 +56,14 @@ class MultiMongoClient:
         operation_timeout: float | None = None,
         failover_on_full: bool = True,
         full_cluster_cooldown: float = 60.0,
+        deduplicate: bool = False,
+        coordinator_uri: str | None = None,
+        coordinator_database: str = "_pymongomulti",
+        global_unique: bool = False,
+        auto_rebalance: bool = False,
+        replication_factor: int = 1,
+        num_partitions: int = 4096,
+        allow_unacknowledged: bool = False,
         **pymongo_kwargs: Any,
     ) -> None:
         self._configs: tuple[ClusterConfig, ...] = parse_clusters(clusters)
@@ -62,6 +78,14 @@ class MultiMongoClient:
             operation_timeout=operation_timeout,
             failover_on_full=failover_on_full,
             full_cluster_cooldown=full_cluster_cooldown,
+            deduplicate=deduplicate,
+            coordinator_uri=coordinator_uri,
+            coordinator_database=coordinator_database,
+            global_unique=global_unique,
+            auto_rebalance=auto_rebalance,
+            replication_factor=replication_factor,
+            num_partitions=num_partitions,
+            allow_unacknowledged=allow_unacknowledged,
         )
         self._pymongo_kwargs: dict[str, Any] = dict(pymongo_kwargs)
 
@@ -79,6 +103,37 @@ class MultiMongoClient:
             else min(32, max(4, len(self._configs) * 2))
         )
         self._executor = BoundedExecutor(max_workers=worker_count)
+        self._metrics = MetricsRecorder(self._router.cluster_ids)
+        self._coordinator: DistributedCoordinator | None = (
+            DistributedCoordinator(
+                self._options.coordinator_uri,
+                database=self._options.coordinator_database,
+                **{
+                    k: v
+                    for k, v in self._pymongo_kwargs.items()
+                    if k in ("serverSelectionTimeoutMS", "connectTimeoutMS", "tls", "tlsCAFile")
+                },
+            )
+            if self._options.coordinator_uri
+            else None
+        )
+        self._partitions: PartitionManager | None = (
+            PartitionManager(
+                self._coordinator, num_partitions=self._options.num_partitions
+            )
+            if self._coordinator is not None
+            else None
+        )
+        self._rebalancer: RebalanceManager | None = (
+            RebalanceManager(self, self._partitions)
+            if self._partitions is not None
+            else None
+        )
+        self._replicator: ReplicationManager | None = (
+            ReplicationManager(self, self._options.replication_factor)
+            if self._options.replication_factor > 1
+            else None
+        )
         self._clients: dict[str, MongoClient[dict[str, Any]]] = {}
         self._lock = threading.RLock()
         self._closed = False
@@ -131,6 +186,11 @@ class MultiMongoClient:
     def executor(self) -> BoundedExecutor:
         """The shared bounded executor for this client."""
         return self._executor
+
+    @property
+    def coordinator(self) -> DistributedCoordinator | None:
+        """Optional MongoDB-backed distributed coordinator."""
+        return self._coordinator
 
     @property
     def closed(self) -> bool:
@@ -227,6 +287,224 @@ class MultiMongoClient:
             )
         return sorted_names
 
+    def watch(
+        self,
+        pipeline: Any = None,
+        full_document: str | None = None,
+        resume_after: Any = None,
+        max_await_time_ms: int | None = None,
+        batch_size: int | None = None,
+        **kwargs: Any,
+    ) -> MultiChangeStream:
+        """Open a multiplexed change stream across all configured clusters."""
+        self._ensure_open()
+        return MultiChangeStream(
+            {cid: self._clients[cid].watch for cid in self.cluster_ids},
+            pipeline=pipeline,
+            full_document=full_document,
+            resume_after=resume_after,
+            max_await_time_ms=max_await_time_ms,
+            batch_size=batch_size,
+            failure_policy=self._options.failure_policy,
+            track_source=self._options.track_source,
+            **kwargs,
+        )
+
+    def health(self) -> dict[str, Any]:
+        """Check availability and ping latency of all clusters (and coordinator if configured)."""
+        self._ensure_open()
+
+        def _check(cid: str) -> dict[str, Any]:
+            t0 = time.perf_counter()
+            self._clients[cid].admin.command("ping")
+            return {"available": True, "latency_ms": round((time.perf_counter() - t0) * 1000, 2)}
+
+        outcomes = self._executor.map_clusters(
+            self.cluster_ids, _check, timeout=self._options.operation_timeout
+        )
+        clusters_health: dict[str, dict[str, Any]] = {}
+        healthy_count = 0
+        for cid in self.cluster_ids:
+            res, err = outcomes[cid]
+            if err is not None:
+                clusters_health[cid] = {"available": False, "error": redact_text(str(err))}
+            else:
+                healthy_count += 1
+                clusters_health[cid] = dict(res or {"available": True})
+
+        status = (
+            "healthy"
+            if healthy_count == len(self.cluster_ids)
+            else ("degraded" if healthy_count > 0 else "unavailable")
+        )
+        return {
+            "status": status,
+            "mode": "lightweight",
+            "clusters": clusters_health,
+            "coordinator": None,
+        }
+
+    def stats(self) -> dict[str, Any]:
+        """Return in-process operation, latency, and failover metrics."""
+        self._ensure_open()
+        return self._metrics.snapshot()
+
+    def cluster_stats(self, database: str = "admin") -> dict[str, Any]:
+        """Return per-cluster storage/document stats where server permissions allow."""
+        self._ensure_open()
+
+        def _stat_one(cid: str) -> dict[str, Any]:
+            raw = self._clients[cid][database].command("dbStats")
+            return {
+                "collections": raw.get("collections"),
+                "objects": raw.get("objects"),
+                "dataSize": raw.get("dataSize"),
+                "storageSize": raw.get("storageSize"),
+                "indexSize": raw.get("indexSize"),
+            }
+
+        outcomes = self._executor.map_clusters(
+            self.cluster_ids, _stat_one, timeout=self._options.operation_timeout
+        )
+        out: dict[str, Any] = {}
+        for cid in self.cluster_ids:
+            res, err = outcomes[cid]
+            out[cid] = res if err is None else {"error": redact_text(str(err))}
+        return out
+
+    def partition_stats(self, namespace: str | None = None) -> dict[str, Any]:
+        """Return virtual partition ownership summary (requires coordinated mode)."""
+        self._ensure_open()
+        if self._partitions is None:
+            return {"enabled": False, "mode": "lightweight", "partitions": 0}
+        return self._partitions.stats(namespace)
+
+    def replication_status(self) -> dict[str, Any]:
+        """Return replication lag and checkpoint summary (requires coordinated mode)."""
+        self._ensure_open()
+        if self._replicator is None:
+            return {"enabled": False, "replication_factor": self._options.replication_factor, "clusters": {}}
+        return self._replicator.status()
+
+    def start_session(self, **kwargs: Any) -> MultiSession:
+        """Start a ``MultiSession`` managing independent native sessions per cluster."""
+        self._ensure_open()
+        return MultiSession(self, **kwargs)
+
+    def saga(self, *, timeout: float | None = None) -> SagaTransaction:
+        """Start a coordinated ``SagaTransaction`` with reverse compensation."""
+        self._ensure_open()
+        return SagaTransaction(self, timeout=timeout)
+
+    def migration_status(self) -> dict[str, Any]:
+        """Return active and recent rebalance/migration status (requires coordinated mode)."""
+        self._ensure_open()
+        if self._coordinator is None:
+            return {"enabled": False, "active_migrations": []}
+        rows = list(self._coordinator.migrations.find({}).sort("updated_at", -1).limit(20))
+        active = [dict(r) for r in rows if r.get("state") in ("STARTED", "COPYING", "VERIFIED")]
+        return {"enabled": True, "active_migrations": active, "recent": [dict(r) for r in rows]}
+
+    def add_cluster(
+        self,
+        cluster_id: str,
+        uri: str,
+        *,
+        weight: float = 1.0,
+        **options: Any,
+    ) -> None:
+        """Dynamically add a new cluster to this client (and coordinator if configured)."""
+        self._ensure_open()
+        cfg = ClusterConfig(name=cluster_id, uri=uri, options=options)
+        with self._lock:
+            self._router.add_cluster(cfg.name)
+            merged_opts = dict(self._pymongo_kwargs)
+            merged_opts.update(cfg.options)
+            for key in WRAPPER_OPTION_KEYS:
+                merged_opts.pop(key, None)
+            self._clients[cfg.name] = MongoClient(cfg.uri, **merged_opts)
+            self._configs = (*self._configs, cfg)
+            self._metrics.add_cluster(cfg.name)
+        if self._coordinator is not None:
+            self._coordinator.register_clusters([cfg.name], weights={cfg.name: weight})
+
+    def rebalance(
+        self,
+        *,
+        namespace: str | None = None,
+        strategy: RebalanceStrategy = "storage",
+        max_workers: int = 4,
+        dry_run: bool = True,
+        capacity_limits: dict[str, int] | None = None,
+        utilization_threshold: float = 0.85,
+        offline: bool = False,
+    ) -> dict[str, Any]:
+        """Plan or execute partition rebalancing across clusters (requires coordinator_uri)."""
+        self._ensure_open()
+        if self._rebalancer is None or self._partitions is None:
+            raise MultiMongoError("rebalance() requires coordinator_uri to be configured.")
+        ns = namespace or "default.default"
+        self._partitions.initialize_namespace(ns, self.cluster_ids)
+        moves = self._rebalancer.plan_rebalance(
+            namespace=ns,
+            strategy=strategy,
+            capacity_limits=capacity_limits,
+            utilization_threshold=utilization_threshold,
+        )
+        if dry_run or not moves:
+            return {"dry_run": dry_run, "planned_moves": len(moves), "moves": moves, "completed": []}
+
+        completed: list[dict[str, Any]] = []
+        for mv in moves:
+            completed.append(
+                self._rebalancer.migrate_partition(
+                    namespace=mv["namespace"],
+                    partition_id=mv["partition_id"],
+                    source=mv["source"],
+                    target=mv["target"],
+                    offline=offline,
+                )
+            )
+        return {
+            "dry_run": False,
+            "planned_moves": len(moves),
+            "moves": moves,
+            "completed": completed,
+        }
+
+    def drain_cluster(
+        self,
+        cluster_id: str,
+        *,
+        namespace: str,
+        dry_run: bool = False,
+        offline: bool = False,
+    ) -> dict[str, Any]:
+        """Safely migrate all partitions off ``cluster_id`` onto remaining clusters."""
+        self._ensure_open()
+        self._router.validate_cluster_id(cluster_id)
+        if self._rebalancer is None or self._partitions is None:
+            raise MultiMongoError("drain_cluster() requires coordinator_uri to be configured.")
+        moves = self._rebalancer.plan_rebalance(namespace=namespace, drain_cluster=cluster_id)
+        if dry_run or not moves:
+            return {"dry_run": dry_run, "planned_moves": len(moves), "moves": moves, "completed": []}
+        completed = [
+            self._rebalancer.migrate_partition(
+                namespace=mv["namespace"],
+                partition_id=mv["partition_id"],
+                source=mv["source"],
+                target=mv["target"],
+                offline=offline,
+            )
+            for mv in moves
+        ]
+        return {
+            "dry_run": False,
+            "planned_moves": len(moves),
+            "moves": moves,
+            "completed": completed,
+        }
+
     def get_database(self, name: str) -> MultiDatabase:
         """Return a ``MultiDatabase`` handle for ``name``."""
         self._ensure_open()
@@ -248,7 +526,11 @@ class MultiMongoClient:
             if self._closed:
                 return
             self._closed = True
+            if self._replicator is not None:
+                self._replicator.stop()
             self._cleanup_clients()
+            if self._coordinator is not None:
+                self._coordinator.close()
         self._executor.shutdown(wait=True)
 
     def __enter__(self) -> MultiMongoClient:

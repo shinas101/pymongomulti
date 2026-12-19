@@ -18,6 +18,66 @@ from pymongomulti.errors import UnsupportedOperationError
 SortSpec = tuple[tuple[str, int], ...]
 
 _MISSING = object()
+_EMPTY_ARRAY = object()
+
+_SUPPORTED_COLLATION_KEYS = frozenset({"locale", "strength", "caseLevel", "numericOrdering"})
+
+
+def build_collator(collation: Mapping[str, Any] | None) -> Any | None:
+    """Build an optional ``PyICU`` collator matching supported MongoDB collation options.
+
+    Returns ``None`` for ``None`` or ``"simple"`` locale. Raises
+    ``UnsupportedOperationError`` if a non-simple collation is requested without
+    ``PyICU`` installed or with unsupported collation options.
+    """
+    if collation is None:
+        return None
+    locale = collation.get("locale")
+    if not locale or locale == "simple":
+        return None
+
+    unsupported_keys = set(collation.keys()) - _SUPPORTED_COLLATION_KEYS
+    if unsupported_keys:
+        raise UnsupportedOperationError(
+            f"Collation option(s) {sorted(unsupported_keys)} are not supported for "
+            "distributed sorting across clusters."
+        )
+
+    try:
+        import icu  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise UnsupportedOperationError(
+            f"Non-simple collation ({locale!r}) with distributed sort across multiple "
+            "clusters requires the optional 'PyICU' package."
+        ) from exc
+
+    collator = icu.Collator.createInstance(icu.Locale(str(locale)))
+    strength = collation.get("strength")
+    if strength is not None:
+        strength_map = {
+            1: icu.Collator.PRIMARY,
+            2: icu.Collator.SECONDARY,
+            3: icu.Collator.TERTIARY,
+            4: icu.Collator.QUATERNARY,
+            5: icu.Collator.IDENTICAL,
+        }
+        if strength not in strength_map:
+            raise UnsupportedOperationError(f"Unsupported collation strength: {strength!r}.")
+        collator.setStrength(strength_map[strength])
+
+    if "caseLevel" in collation:
+        collator.setAttribute(
+            icu.UCollAttribute.CASE_LEVEL,
+            icu.UCollAttributeValue.ON if collation["caseLevel"] else icu.UCollAttributeValue.OFF,
+        )
+    if "numericOrdering" in collation:
+        collator.setAttribute(
+            icu.UCollAttribute.NUMERIC_COLLATION,
+            icu.UCollAttributeValue.ON
+            if collation["numericOrdering"]
+            else icu.UCollAttributeValue.OFF,
+        )
+    return collator
 
 
 def normalize_sort_spec(
@@ -179,33 +239,41 @@ def bson_compare(a: Any, b: Any) -> int:
     return 0  # pragma: no cover
 
 
-def _extract_field(doc: Mapping[str, Any], path: str) -> Any:
-    """Extract a possibly dotted field from ``doc``, returning ``_MISSING`` if absent."""
-    if "." not in path:
-        return doc.get(path, _MISSING)
-    cur: Any = doc
-    for part in path.split("."):
-        if isinstance(cur, Mapping) and part in cur:
-            cur = cur[part]
-        elif isinstance(cur, list):
-            raise UnsupportedOperationError(
-                f"Sorting on array field {path!r} across clusters is not supported."
-            )
-        else:
-            return _MISSING
-    return cur
+def _extract_sort_candidates(cur: Any, parts: list[str], idx: int) -> list[Any]:
+    """Extract all candidate sort values along ``parts[idx:]``, expanding arrays."""
+    if isinstance(cur, list):
+        if not cur:
+            return [_EMPTY_ARRAY]
+        out: list[Any] = []
+        for elem in cur:
+            out.extend(_extract_sort_candidates(elem, parts, idx))
+        return out or [_EMPTY_ARRAY]
+
+    if idx >= len(parts):
+        return [cur]
+
+    part = parts[idx]
+    if isinstance(cur, Mapping) and part in cur:
+        return _extract_sort_candidates(cur[part], parts, idx + 1)
+    return [_MISSING]
 
 
-def _normalize_for_sort(value: Any) -> tuple[int, Any]:
+def _normalize_for_sort(value: Any, collator: Any = None) -> tuple[int, Any]:
     """Precompute ``(bson_rank, normalized_comparable)`` once per document for fast heap sifts."""
+    if value is _EMPTY_ARRAY:
+        return 0, 1
     rank = _bson_type_rank(value)
-    if rank in (0, 1, 12):
+    if rank == 0:
+        return 0, 0
+    if rank in (1, 12):
         return rank, None
     if rank == 2:
         if isinstance(value, (int, Int64)):
             return rank, (1, int(value))
         nan_v, dec_v = _to_decimal(value)
         return rank, (0, 0) if nan_v else (1, dec_v)
+    if rank == 3 and collator is not None:
+        return rank, collator.getSortKey(value)
     if rank == 6:
         sub = value.subtype if isinstance(value, Binary) else 0
         raw = bytes(value)
@@ -234,7 +302,9 @@ def _compare_normalized(a: tuple[int, Any], b: tuple[int, Any]) -> int:
     rb, vb = b
     if ra != rb:
         return -1 if ra < rb else 1
-    if ra in (0, 1, 12):
+    if ra == 0:
+        return int(va > vb) - int(va < vb)
+    if ra in (1, 12):
         return 0
     if ra == 4:
         return bson_compare(va, vb)
@@ -265,9 +335,31 @@ class BSONSortKey:
         )
 
 
-def extract_sort_key(doc: Mapping[str, Any], sort_spec: SortSpec) -> BSONSortKey:
+def _extract_field_sort_val(
+    doc: Mapping[str, Any], path: str, direction: int, collator: Any = None
+) -> tuple[int, Any]:
+    parts = path.split(".")
+    candidates = _extract_sort_candidates(doc, parts, 0)
+    if len(candidates) == 1:
+        return _normalize_for_sort(candidates[0], collator=collator)
+    # MongoDB array sort semantics: min element for ascending, max element for descending.
+    normalized = [_normalize_for_sort(c, collator=collator) for c in candidates]
+    best = normalized[0]
+    for item in normalized[1:]:
+        cmp_res = _compare_normalized(item, best)
+        if (direction == 1 and cmp_res < 0) or (direction == -1 and cmp_res > 0):
+            best = item
+    return best
+
+
+def extract_sort_key(
+    doc: Mapping[str, Any], sort_spec: SortSpec, collator: Any = None
+) -> BSONSortKey:
     """Extract a pre-normalized ``BSONSortKey`` from ``doc`` according to ``sort_spec``."""
-    values = tuple(_normalize_for_sort(_extract_field(doc, field)) for field, _ in sort_spec)
+    values = tuple(
+        _extract_field_sort_val(doc, field, direction, collator=collator)
+        for field, direction in sort_spec
+    )
     directions = tuple(direction for _, direction in sort_spec)
     return BSONSortKey(values=values, directions=directions)
 
@@ -356,6 +448,7 @@ def kway_merge_iters(
     *,
     skip: int = 0,
     limit: int = 0,
+    collator: Any = None,
 ) -> Iterator[Any]:
     """Lazily merge K pre-sorted iterators in O(N log K) time and O(K) auxiliary memory.
 
@@ -369,7 +462,7 @@ def kway_merge_iters(
             doc = next(it)
         except StopIteration:
             continue
-        key = extract_sort_key(doc, sort_spec)
+        key = extract_sort_key(doc, sort_spec, collator=collator)
         heapq.heappush(heap, (key, cluster_idx, seq, doc))
         seq += 1
 
@@ -382,7 +475,7 @@ def kway_merge_iters(
         except StopIteration:
             pass
         else:
-            nxt_key = extract_sort_key(nxt, sort_spec)
+            nxt_key = extract_sort_key(nxt, sort_spec, collator=collator)
             heapq.heappush(heap, (nxt_key, cluster_idx, seq, nxt))
             seq += 1
 

@@ -47,6 +47,7 @@ class AsyncMultiMongoClient:
         operation_timeout: float | None = None,
         failover_on_full: bool = True,
         full_cluster_cooldown: float = 60.0,
+        deduplicate: bool = False,
         **pymongo_kwargs: Any,
     ) -> None:
         self._configs: tuple[ClusterConfig, ...] = parse_clusters(clusters)
@@ -61,6 +62,7 @@ class AsyncMultiMongoClient:
             operation_timeout=operation_timeout,
             failover_on_full=failover_on_full,
             full_cluster_cooldown=full_cluster_cooldown,
+            deduplicate=deduplicate,
         )
         self._pymongo_kwargs: dict[str, Any] = dict(pymongo_kwargs)
 

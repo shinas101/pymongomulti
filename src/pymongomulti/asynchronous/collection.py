@@ -26,7 +26,11 @@ from pymongomulti._helpers import (
     validate_bulk_requests,
     validate_upsert_routing,
 )
-from pymongomulti.aggregate import plan_aggregation, reduce_aggregation_results
+from pymongomulti.aggregate import (
+    explain_aggregation,
+    plan_aggregation,
+    reduce_aggregation_results,
+)
 from pymongomulti.asynchronous.cursor import AsyncMultiCursor
 from pymongomulti.document import wrap_document
 from pymongomulti.errors import (
@@ -47,6 +51,12 @@ from pymongomulti.results import (
     MultiInsertManyResult,
     MultiInsertOneResult,
     MultiUpdateResult,
+)
+from pymongomulti.search import (
+    RankingStrategy,
+    build_atlas_search_stage,
+    collect_search_outcomes,
+    fuse_search_results,
 )
 
 if TYPE_CHECKING:
@@ -1158,12 +1168,31 @@ class AsyncMultiCollection:
 
         await self._run_all_clusters("drop_indexes", _drop)
 
+    def explain_aggregate(
+        self,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        memory_limit_mb: float | None = None,
+        allowDiskUse: bool = False,  # noqa: N803
+    ) -> dict[str, Any]:
+        """Return the distributed query execution plan for ``pipeline``."""
+        self.client._ensure_open()
+        return explain_aggregation(
+            pipeline,
+            self.client.cluster_ids,
+            memory_limit_mb=memory_limit_mb,
+            allow_disk_use=allowDiskUse,
+        )
+
     async def aggregate(
         self,
         pipeline: Sequence[Mapping[str, Any]],
         session: Any = None,
         let: Mapping[str, Any] | None = None,
         comment: Any = None,
+        *,
+        allowDiskUse: bool = False,  # noqa: N803
+        memory_limit_mb: float | None = None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         self.client._ensure_open()
@@ -1175,7 +1204,11 @@ class AsyncMultiCollection:
 
         async def _agg_one(cid: str) -> list[dict[str, Any]]:
             cursor = await self.on(cid).aggregate(
-                plan.cluster_pipeline, let=let, comment=comment, **kwargs
+                plan.cluster_pipeline,
+                let=let,
+                comment=comment,
+                allowDiskUse=allowDiskUse,
+                **kwargs,
             )
             return [dict(doc) async for doc in cursor]
 
@@ -1183,9 +1216,76 @@ class AsyncMultiCollection:
         successes, errors, succeeded = collect_read_results(
             "aggregate", targets, outcomes, self.client.options.failure_policy
         )
-        reduced = reduce_aggregation_results(plan, [docs for _, docs in successes])
+        per_cluster_docs = [docs for _, docs in successes]
+        for union in plan.unions:
+            union_docs = await self._database[union.collection].aggregate(
+                union.pipeline,
+                let=let,
+                comment=comment,
+                allowDiskUse=allowDiskUse,
+                memory_limit_mb=memory_limit_mb,
+                **kwargs,
+            )
+            per_cluster_docs.append(union_docs)
+        reduced = reduce_aggregation_results(plan, per_cluster_docs)
+        if plan.coordinator_stages:
+            raise UnsupportedOperationError(
+                "Coordinator-side stages ($lookup/$graphLookup/$facet/$setWindowFields/$merge/$out) "
+                "are currently supported on synchronous MultiCollection.aggregate()."
+            )
         check_read_errors("aggregate", errors, succeeded, self.client.options.failure_policy, reduced)
         return reduced
+
+    async def atlas_search(
+        self,
+        query_or_spec: str | Mapping[str, Any],
+        *,
+        index: str = "default",
+        path: str | Sequence[str] | Mapping[str, Any] | None = None,
+        limit: int = 20,
+        skip: int = 0,
+        ranking: RankingStrategy = "rrf",
+        rrf_k: int = 60,
+        allow_missing_index: bool = True,
+        post_filter: Mapping[str, Any] | None = None,
+    ) -> list[Any]:
+        """Run federated Atlas ``$search`` across clusters and fuse hits (RRF or raw score)."""
+        self.client._ensure_open()
+        search_stage = build_atlas_search_stage(query_or_spec, index=index, path=path)
+        candidate_limit = max(limit + skip, 20)
+        pipeline: list[dict[str, Any]] = [search_stage]
+        if post_filter:
+            pipeline.append({"$match": dict(post_filter)})
+        pipeline.extend(
+            [
+                {"$set": {"_search_score": {"$meta": "searchScore"}}},
+                {"$limit": candidate_limit},
+            ]
+        )
+
+        targets = self.client.router.select_read_clusters(
+            operation="atlas_search", database=self._database.name, collection=self._name
+        )
+
+        async def _search_one(cid: str) -> list[dict[str, Any]]:
+            cur = await self.on(cid).aggregate(pipeline)
+            return [dict(doc) async for doc in cur]
+
+        outcomes = await self._run_read(targets, _search_one)
+        per_cluster = collect_search_outcomes(
+            targets,
+            outcomes,
+            allow_missing_index=allow_missing_index,
+            failure_policy=self.client.options.failure_policy,
+        )
+        return fuse_search_results(
+            per_cluster,
+            ranking=ranking,
+            rrf_k=rrf_k,
+            skip=skip,
+            limit=limit,
+            track_source=self.client.options.track_source,
+        )
 
     def __repr__(self) -> str:
         return f"AsyncMultiCollection(database={self._database!r}, name={self._name!r})"

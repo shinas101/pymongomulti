@@ -144,6 +144,13 @@ class ClusterRouter:
             )
         return cluster_id
 
+    def add_cluster(self, cluster_id: str) -> None:
+        """Dynamically register an additional cluster ID for routing."""
+        if cluster_id in self._cluster_set:
+            raise ConfigurationError(f"Cluster {cluster_id!r} is already registered.")
+        self._cluster_ids = (*self._cluster_ids, cluster_id)
+        self._cluster_set = frozenset(self._cluster_ids)
+
     def select_read_clusters(
         self,
         *,

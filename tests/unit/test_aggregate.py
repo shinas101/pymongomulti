@@ -52,11 +52,11 @@ def test_aggregation_count_stage() -> None:
 
 
 def test_aggregation_rejects_unsupported_stages_and_accumulators() -> None:
-    with pytest.raises(UnsupportedOperationError, match=r"\$lookup"):
-        plan_aggregation([{"$lookup": {"from": "other", "localField": "a", "foreignField": "b", "as": "c"}}])
+    with pytest.raises(UnsupportedOperationError, match=r"\$bucket"):
+        plan_aggregation([{"$bucket": {"groupBy": "$x", "boundaries": [0, 10]}}])
 
-    with pytest.raises(UnsupportedOperationError, match=r"\$out"):
-        plan_aggregation([{"$out": "target"}])
+    with pytest.raises(UnsupportedOperationError, match=r"\$setWindowFields"):
+        plan_aggregation([{"$setWindowFields": {"bad": 1}}])
 
     with pytest.raises(UnsupportedOperationError, match=r"\$push"):
         plan_aggregation([{"$group": {"_id": "$k", "items": {"$push": "$v"}}}])

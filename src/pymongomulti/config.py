@@ -29,6 +29,14 @@ WRAPPER_OPTION_KEYS: frozenset[str] = frozenset(
         "operation_timeout",
         "failover_on_full",
         "full_cluster_cooldown",
+        "deduplicate",
+        "coordinator_uri",
+        "coordinator_database",
+        "global_unique",
+        "auto_rebalance",
+        "replication_factor",
+        "num_partitions",
+        "allow_unacknowledged",
     }
 )
 
@@ -93,6 +101,14 @@ class MultiClientOptions:
     operation_timeout: float | None = None
     failover_on_full: bool = True
     full_cluster_cooldown: float = 60.0
+    deduplicate: bool = False
+    coordinator_uri: str | None = None
+    coordinator_database: str = "_pymongomulti"
+    global_unique: bool = False
+    auto_rebalance: bool = False
+    replication_factor: int = 1
+    num_partitions: int = 4096
+    allow_unacknowledged: bool = False
 
     def __post_init__(self) -> None:
         if self.failure_policy not in ("strict", "partial"):
@@ -105,6 +121,14 @@ class MultiClientOptions:
             raise ConfigurationError("operation_timeout must be > 0 when specified.")
         if self.full_cluster_cooldown < 0:
             raise ConfigurationError("full_cluster_cooldown must be >= 0.")
+        if self.replication_factor < 1:
+            raise ConfigurationError("replication_factor must be >= 1.")
+        if self.num_partitions < 1:
+            raise ConfigurationError("num_partitions must be >= 1.")
+        if (self.global_unique or self.auto_rebalance or self.replication_factor > 1) and not self.coordinator_uri:
+            raise ConfigurationError(
+                "coordinator_uri is required when global_unique, auto_rebalance, or replication_factor > 1 is enabled."
+            )
 
 
 ClusterInput = (

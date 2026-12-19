@@ -11,6 +11,7 @@ from pymongo.errors import (
     AutoReconnect,
     BulkWriteError,
     ConnectionFailure,
+    DuplicateKeyError,
     ExecutionTimeout,
     NetworkTimeout,
     OperationFailure,
@@ -175,6 +176,51 @@ class AmbiguousWriteError(MultiMongoError):
 
 class UnsupportedOperationError(MultiMongoError):
     """Raised when an operation or option has no safe distributed semantics."""
+
+
+class AggregationMemoryLimitError(MultiMongoError):
+    """Raised when distributed aggregation exceeds ``memory_limit_mb`` with ``allowDiskUse=False``."""
+
+
+class ChangeStreamRecoveryError(MultiMongoError):
+    """Raised when a change stream encounters an unrecoverable error (e.g. expired resume token)."""
+
+    def __init__(self, message: str, *, cluster_id: str | None = None, cause: Exception | None = None) -> None:
+        super().__init__(message)
+        self.cluster_id = cluster_id
+        self.cause = cause
+
+
+class CoordinatorUnavailableError(MultiMongoError):
+    """Raised when a coordinator-dependent operation cannot reach the metadata store."""
+
+
+class GlobalDuplicateKeyError(DuplicateKeyError, MultiMongoError):
+    """Raised when a write violates a global unique index across clusters."""
+
+
+class PartitionOwnershipError(MultiMongoError):
+    """Raised when partition ownership or write-fencing epoch validation fails."""
+
+
+class MigrationError(MultiMongoError):
+    """Raised when a partition migration or cluster rebalance fails."""
+
+
+class ReplicationError(MultiMongoError):
+    """Raised when application-level replication fails or detects a conflict."""
+
+
+class DistributedTransactionError(MultiMongoError):
+    """Raised when a distributed saga or multi-session transaction fails."""
+
+
+class CompensationError(DistributedTransactionError):
+    """Raised when one or more saga compensation callbacks fail."""
+
+
+class ConsistencyError(MultiMongoError):
+    """Raised when optimistic concurrency or consistency checks fail after retries."""
 
 
 def is_ambiguous_error(exc: Exception) -> bool:

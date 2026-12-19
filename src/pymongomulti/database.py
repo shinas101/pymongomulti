@@ -82,6 +82,31 @@ class MultiDatabase:
             )
         return sorted_names
 
+    def watch(
+        self,
+        pipeline: Any = None,
+        full_document: str | None = None,
+        resume_after: Any = None,
+        max_await_time_ms: int | None = None,
+        batch_size: int | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Open a multiplexed change stream for this database across all clusters."""
+        from pymongomulti.changestream import MultiChangeStream
+
+        self._client._ensure_open()
+        return MultiChangeStream(
+            {cid: self.on(cid).watch for cid in self._client.cluster_ids},
+            pipeline=pipeline,
+            full_document=full_document,
+            resume_after=resume_after,
+            max_await_time_ms=max_await_time_ms,
+            batch_size=batch_size,
+            failure_policy=self._client.options.failure_policy,
+            track_source=self._client.options.track_source,
+            **kwargs,
+        )
+
     def get_collection(self, name: str) -> MultiCollection:
         """Return a ``MultiCollection`` handle for ``name``."""
         self._client._ensure_open()

@@ -7,10 +7,18 @@ from typing import TYPE_CHECKING, Any
 
 from pymongo.errors import InvalidOperation
 
+from pymongomulti.dedup import (
+    DeduplicationConfig,
+    DedupStrategy,
+    MissingKeyPolicy,
+    deduplicate_iter,
+    normalize_dedup_keys,
+)
 from pymongomulti.document import wrap_document
 from pymongomulti.errors import PartialReadError, UnsupportedOperationError
 from pymongomulti.merge import (
     SortSpec,
+    build_collator,
     kway_merge_iters,
     normalize_sort_spec,
     prepare_sort_projection,
@@ -72,6 +80,11 @@ class MultiCursor:
         self._max_time_ms = max_time_ms
         self._collation = dict(collation) if collation is not None else None
         self._extra_kwargs = dict(kwargs)
+        self._dedup_config: DeduplicationConfig | None = (
+            DeduplicationConfig(keys=("_id",))
+            if (collection.client.options.deduplicate or collection.client.options.replication_factor > 1)
+            else None
+        )
 
         self._started = False
         self._closed = False
@@ -143,9 +156,31 @@ class MultiCursor:
         self._max_time_ms = max_time_ms
         return self
 
+    def deduplicate(
+        self,
+        key: str | Sequence[str] = "_id",
+        strategy: DedupStrategy = "first",
+        *,
+        missing: MissingKeyPolicy = "include",
+        max_keys: int | None = None,
+        memory_limit_mb: float | None = None,
+        disk_spill: bool = False,
+    ) -> MultiCursor:
+        """Enable global deduplication across clusters before global ``skip`` and ``limit``."""
+        self._check_not_started()
+        self._dedup_config = DeduplicationConfig(
+            keys=normalize_dedup_keys(key),
+            strategy=strategy,
+            missing=missing,
+            max_keys=max_keys,
+            memory_limit_mb=memory_limit_mb,
+            disk_spill=disk_spill,
+        )
+        return self
+
     def clone(self) -> MultiCursor:
         """Return an unexecuted copy of this cursor with identical options."""
-        return MultiCursor(
+        cloned = MultiCursor(
             self._collection,
             filter=self._filter,
             projection=self._projection,
@@ -158,6 +193,8 @@ class MultiCursor:
             collation=self._collation,
             **self._extra_kwargs,
         )
+        cloned._dedup_config = self._dedup_config
+        return cloned
 
     def rewind(self) -> MultiCursor:
         """Close any active underlying cursors and reset iteration state."""
@@ -189,14 +226,10 @@ class MultiCursor:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
-    def _validate_collation(self, cluster_count: int) -> None:
+    def _validate_collation(self, cluster_count: int) -> Any | None:
         if self._collation is not None and self._sort_spec is not None and cluster_count > 1:
-            locale = self._collation.get("locale")
-            if locale and locale != "simple":
-                raise UnsupportedOperationError(
-                    f"Non-simple collation ({locale!r}) with distributed sort across "
-                    "multiple clusters is not supported."
-                )
+            return build_collator(self._collation)
+        return None
 
     def _build_cluster_cursor(
         self,
@@ -212,8 +245,8 @@ class MultiCursor:
         )
         if self._sort_spec is not None:
             cur = cur.sort(list(self._sort_spec))
-        if self._limit > 0:
-            # Push global skip + limit as local upper bound to bound server work.
+        if self._limit > 0 and self._dedup_config is None:
+            # Push global skip + limit as local upper bound when not deduplicating.
             cur = cur.limit(self._skip + self._limit)
         if self._batch_size > 0:
             cur = cur.batch_size(self._batch_size)
@@ -223,28 +256,6 @@ class MultiCursor:
             cur = cur.max_time_ms(self._max_time_ms)
         return cur
 
-    def _iter_cluster(
-        self,
-        cid: str,
-        cur: Cursor[dict[str, Any]],
-        injected_fields: tuple[str, ...],
-        track_source: bool,
-    ) -> Iterator[Any]:
-        try:
-            for doc in cur:
-                wrapped = wrap_document(doc, cid, track_source=track_source)
-                if injected_fields:
-                    strip_injected_fields(wrapped, injected_fields)
-                yield wrapped
-        except Exception as exc:
-            self._errors[cid] = exc
-            if self._collection.client.options.failure_policy == "strict":
-                self.close()
-                raise PartialReadError(
-                    f"Cursor iteration failed on cluster {cid!r}: {exc}",
-                    errors=self._errors,
-                ) from exc
-
     def _build_iterator(self) -> Iterator[Any]:
         self._collection.client._ensure_open()
         targets = self._collection.client.router.select_read_clusters(
@@ -253,8 +264,13 @@ class MultiCursor:
             collection=self._collection.name,
             filter=self._filter,
         )
-        self._validate_collation(len(targets))
-        adjusted_proj, injected = prepare_sort_projection(self._projection, self._sort_spec)
+        collator = self._validate_collation(len(targets))
+        needed_fields = list(self._sort_spec or ())
+        if self._dedup_config is not None:
+            needed_fields.extend((k, 1) for k in self._dedup_config.keys)
+        adjusted_proj, injected = prepare_sort_projection(
+            self._projection, tuple(needed_fields) if needed_fields else None
+        )
         track = self._collection.client.options.track_source
 
         for cid in targets:
@@ -277,19 +293,22 @@ class MultiCursor:
 
         try:
             if self._sort_spec is None:
-                skipped = 0
-                yielded = 0
-                for cid, cur in list(self._cursors.items()):
-                    for doc in self._iter_cluster(cid, cur, injected, track):
-                        if skipped < self._skip:
-                            skipped += 1
-                            continue
-                        yield doc
-                        yielded += 1
-                        if self._limit > 0 and yielded >= self._limit:
-                            return
+                def _unsorted_stream() -> Iterator[Any]:
+                    for cid, cur in list(self._cursors.items()):
+                        try:
+                            for doc in cur:
+                                yield wrap_document(doc, cid, track_source=track)
+                        except Exception as exc:
+                            self._errors[cid] = exc
+                            if self._collection.client.options.failure_policy == "strict":
+                                self.close()
+                                raise PartialReadError(
+                                    f"Cursor iteration failed on cluster {cid!r}: {exc}",
+                                    errors=self._errors,
+                                ) from exc
+
+                stream: Iterator[Any] = _unsorted_stream()
             else:
-                # For sorted merge, strip injected fields AFTER extracting sort keys.
                 raw_iters = []
                 for cid, cur in self._cursors.items():
                     def _raw_stream(c_id: str = cid, c_cur: Cursor[dict[str, Any]] = cur) -> Iterator[Any]:
@@ -307,15 +326,29 @@ class MultiCursor:
 
                     raw_iters.append(_raw_stream())
 
-                for doc in kway_merge_iters(
+                stream = kway_merge_iters(
                     raw_iters,
                     self._sort_spec,
-                    skip=self._skip,
-                    limit=self._limit,
-                ):
-                    if injected:
-                        strip_injected_fields(doc, injected)
-                    yield doc
+                    skip=0,
+                    limit=0,
+                    collator=collator,
+                )
+
+            if self._dedup_config is not None:
+                stream = deduplicate_iter(stream, self._dedup_config)
+
+            skipped = 0
+            yielded = 0
+            for doc in stream:
+                if skipped < self._skip:
+                    skipped += 1
+                    continue
+                if injected:
+                    strip_injected_fields(doc, injected)
+                yield doc
+                yielded += 1
+                if self._limit > 0 and yielded >= self._limit:
+                    return
         finally:
             self._exhausted = True
             self._close_underlying()
