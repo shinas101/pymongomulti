@@ -46,6 +46,8 @@ class MultiMongoClient:
         primary_cluster: str | None = None,
         hash_key: Any = "_id",
         operation_timeout: float | None = None,
+        failover_on_full: bool = True,
+        full_cluster_cooldown: float = 60.0,
         **pymongo_kwargs: Any,
     ) -> None:
         self._configs: tuple[ClusterConfig, ...] = parse_clusters(clusters)
@@ -58,6 +60,8 @@ class MultiMongoClient:
             primary_cluster=primary_cluster,
             hash_key=hash_key,
             operation_timeout=operation_timeout,
+            failover_on_full=failover_on_full,
+            full_cluster_cooldown=full_cluster_cooldown,
         )
         self._pymongo_kwargs: dict[str, Any] = dict(pymongo_kwargs)
 

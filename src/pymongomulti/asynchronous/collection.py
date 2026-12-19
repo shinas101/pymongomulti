@@ -18,7 +18,12 @@ from pymongo.operations import (
 
 from pymongomulti.aggregate import plan_aggregation, reduce_aggregation_results
 from pymongomulti.asynchronous.cursor import AsyncMultiCursor
-from pymongomulti.collection import MultiCollection, _dedup_bson_values, _is_ambiguous_error
+from pymongomulti.collection import (
+    MultiCollection,
+    _dedup_bson_values,
+    _is_ambiguous_error,
+    _is_quota_exceeded_error,
+)
 from pymongomulti.document import wrap_document
 from pymongomulti.errors import (
     AmbiguousWriteError,
@@ -389,37 +394,57 @@ class AsyncMultiCollection:
     ) -> MultiInsertOneResult:
         self.client._ensure_open()
         self._reject_session(session)
-        target = self.client.router.select_insert_cluster(
-            operation="insert_one",
-            database=self._database.name,
-            collection=self._name,
-            document=document,
-        )
-        try:
-            res = await self.on(target).insert_one(
-                dict(document),
-                bypass_document_validation=bypass_document_validation,
-                comment=comment,
-            )
-        except Exception as exc:
-            if _is_ambiguous_error(exc):
-                raise AmbiguousWriteError(
-                    f"insert_one on cluster {target!r} had an ambiguous outcome: {exc}",
-                    cluster_id=target,
-                    cause=exc,
-                    operation="insert_one",
-                ) from exc
-            raise PartialWriteError(
-                f"insert_one failed on cluster {target!r}: {exc}",
-                errors={target: exc},
-                outcomes={target: WriteOutcome.FAILED},
-            ) from exc
+        failover = self.client.options.failover_on_full
+        cooldown = self.client.options.full_cluster_cooldown
+        attempted: set[str] = set()
+        errors: dict[str, Exception] = {}
+        outcomes: dict[str, WriteOutcome] = {}
 
-        return MultiInsertOneResult(
-            inserted_id=res.inserted_id,
-            acknowledged=res.acknowledged,
-            cluster_id=target,
-            raw_result=res,
+        while len(attempted) < len(self.client.cluster_ids):
+            target = self.client.router.select_insert_cluster(
+                operation="insert_one",
+                database=self._database.name,
+                collection=self._name,
+                document=document,
+                exclude=frozenset(attempted),
+            )
+            attempted.add(target)
+            try:
+                res = await self.on(target).insert_one(
+                    dict(document),
+                    bypass_document_validation=bypass_document_validation,
+                    comment=comment,
+                )
+                return MultiInsertOneResult(
+                    inserted_id=res.inserted_id,
+                    acknowledged=res.acknowledged,
+                    cluster_id=target,
+                    raw_result=res,
+                )
+            except Exception as exc:
+                if _is_ambiguous_error(exc):
+                    raise AmbiguousWriteError(
+                        f"insert_one on cluster {target!r} had an ambiguous outcome: {exc}",
+                        cluster_id=target,
+                        cause=exc,
+                        operation="insert_one",
+                    ) from exc
+                errors[target] = exc
+                outcomes[target] = WriteOutcome.FAILED
+                if failover and _is_quota_exceeded_error(exc):
+                    self.client.router.mark_cluster_full(target, cooldown=cooldown)
+                    if len(attempted) < len(self.client.cluster_ids):
+                        continue
+                raise PartialWriteError(
+                    f"insert_one failed on cluster {target!r}: {exc}",
+                    errors=errors,
+                    outcomes=outcomes,
+                ) from exc
+
+        raise PartialWriteError(  # pragma: no cover
+            "insert_one failed on all clusters.",
+            errors=errors,
+            outcomes=outcomes,
         )
 
     async def insert_many(
@@ -802,6 +827,7 @@ class AsyncMultiCollection:
                 raw_results[cid] = res
                 outcomes[cid] = WriteOutcome.SUCCEEDED
                 if res.deleted_count > 0:
+                    self.client.router.clear_cluster_full(cid)
                     return MultiDeleteResult(
                         acknowledged=res.acknowledged,
                         _deleted_count=res.deleted_count,
@@ -871,6 +897,8 @@ class AsyncMultiCollection:
                 raw_results[cid] = res
                 outcomes[cid] = WriteOutcome.SUCCEEDED
                 deleted += res.deleted_count
+                if res.deleted_count > 0:
+                    self.client.router.clear_cluster_full(cid)
 
         if errors:
             any_unknown = any(o == WriteOutcome.UNKNOWN for o in outcomes.values())

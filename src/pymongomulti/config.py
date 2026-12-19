@@ -27,6 +27,8 @@ WRAPPER_OPTION_KEYS: frozenset[str] = frozenset(
         "primary_cluster",
         "hash_key",
         "operation_timeout",
+        "failover_on_full",
+        "full_cluster_cooldown",
     }
 )
 
@@ -89,6 +91,8 @@ class MultiClientOptions:
     primary_cluster: str | None = None
     hash_key: str | Sequence[str] | Callable[[Mapping[str, Any]], Any] | None = "_id"
     operation_timeout: float | None = None
+    failover_on_full: bool = True
+    full_cluster_cooldown: float = 60.0
 
     def __post_init__(self) -> None:
         if self.failure_policy not in ("strict", "partial"):
@@ -99,6 +103,8 @@ class MultiClientOptions:
             raise ConfigurationError("max_workers must be >= 1 when specified.")
         if self.operation_timeout is not None and self.operation_timeout <= 0:
             raise ConfigurationError("operation_timeout must be > 0 when specified.")
+        if self.full_cluster_cooldown < 0:
+            raise ConfigurationError("full_cluster_cooldown must be >= 0.")
 
 
 ClusterInput = (

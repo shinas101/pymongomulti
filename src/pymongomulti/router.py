@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import TYPE_CHECKING, Any
 
 from pymongomulti.errors import ConfigurationError, RoutingError
@@ -115,6 +117,8 @@ class ClusterRouter:
             cluster_ids=self._cluster_ids,
             hash_key=hash_key,
         )
+        self._full_lock = threading.Lock()
+        self._full_clusters: dict[str, float] = {}
 
     @property
     def cluster_ids(self) -> tuple[str, ...]:
@@ -166,6 +170,35 @@ class ClusterRouter:
             self.validate_cluster_id(cid)
         return selected
 
+    def mark_cluster_full(self, cluster_id: str, cooldown: float = 60.0) -> None:
+        """Temporarily mark ``cluster_id`` as full so inserts route to other clusters."""
+        if cooldown <= 0:
+            return
+        with self._full_lock:
+            self._full_clusters[cluster_id] = time.monotonic() + cooldown
+
+    def clear_cluster_full(self, cluster_id: str) -> None:
+        """Clear full-cluster status (e.g. after deletions free space)."""
+        with self._full_lock:
+            self._full_clusters.pop(cluster_id, None)
+
+    def available_insert_clusters(self, exclude: frozenset[str] = frozenset()) -> tuple[str, ...]:
+        """Return candidate clusters not currently excluded or in full-quota cooldown."""
+        now = time.monotonic()
+        with self._full_lock:
+            expired = [cid for cid, exp in self._full_clusters.items() if exp <= now]
+            for cid in expired:
+                del self._full_clusters[cid]
+            full_set = frozenset(self._full_clusters.keys())
+
+        candidates = tuple(
+            cid for cid in self._cluster_ids if cid not in full_set and cid not in exclude
+        )
+        if not candidates:
+            # If all non-excluded clusters are marked full, re-probe them rather than failing blindly.
+            candidates = tuple(cid for cid in self._cluster_ids if cid not in exclude)
+        return candidates
+
     def select_insert_cluster(
         self,
         *,
@@ -173,11 +206,17 @@ class ClusterRouter:
         database: str,
         collection: str,
         document: Mapping[str, Any] | None = None,
+        exclude: frozenset[str] = frozenset(),
     ) -> str:
         """Return a validated single cluster ID for an insert operation."""
+        candidates = self.available_insert_clusters(exclude=exclude)
+        if not candidates:
+            raise RoutingError(f"No clusters available for {operation}.")
         ctx = WriteContext(
-            cluster_ids=self._cluster_ids,
-            primary_cluster=self._primary_cluster,
+            cluster_ids=candidates,
+            primary_cluster=(
+                self._primary_cluster if self._primary_cluster in candidates else candidates[0]
+            ),
             operation=operation,
             database=database,
             collection=collection,
