@@ -55,6 +55,19 @@ def test_dedup_first_last_error_and_missing_policies() -> None:
     )
     assert [d["_id"] for d in ign] == [1, 2, 3]
 
+    # strategy="last" with missing="ignore" preserves stream position of passthrough docs
+    mixed = [
+        {"_id": 1, "tag": "A"},
+        {"_id": 2},
+        {"_id": 3, "tag": "A"},
+    ]
+    ign_last = list(
+        deduplicate_iter(
+            iter(mixed), DeduplicationConfig(keys=("tag",), strategy="last", missing="ignore")
+        )
+    )
+    assert [d["_id"] for d in ign_last] == [2, 3]
+
     with pytest.raises(MultiMongoError, match="missing"):
         list(
             deduplicate_iter(

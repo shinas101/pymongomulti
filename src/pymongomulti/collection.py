@@ -537,6 +537,33 @@ class MultiCollection:
             raise InvalidOperation("documents must be a non-empty list")
 
         self._ensure_acknowledged_writes(self.client.cluster_ids)
+        coord = self.client.coordinator
+        if coord is not None and (
+            self.client.options.global_unique or coord.list_unique_indexes(self.full_name)
+        ):
+            # Coordinated global uniqueness requires per-document reservation & cleanup.
+            coord_ids: list[Any] = []
+            coord_results: dict[str, Any] = {}
+            coord_outcomes: dict[str, WriteOutcome] = dict.fromkeys(
+                self.client.cluster_ids, WriteOutcome.UNATTEMPTED
+            )
+            for doc in docs:
+                r1 = self.insert_one(
+                    doc,
+                    bypass_document_validation=bypass_document_validation,
+                    comment=comment,
+                )
+                coord_ids.append(r1.inserted_id)
+                coord_results.setdefault(r1.cluster_id, []).append(r1.raw_result)
+                coord_outcomes[r1.cluster_id] = WriteOutcome.SUCCEEDED
+            return MultiInsertManyResult(
+                inserted_ids=coord_ids,
+                acknowledged=True,
+                cluster_results=coord_results,
+                outcomes=coord_outcomes,
+                is_partial=False,
+            )
+
         assignments = [
             self.client.router.select_insert_cluster(
                 operation="insert_many",
@@ -929,8 +956,38 @@ class MultiCollection:
         outcomes: dict[str, WriteOutcome] = dict.fromkeys(targets, WriteOutcome.UNATTEMPTED)
         raw_results: dict[str, Any] = {}
 
+        coord = self.client.coordinator
         for cid in targets:
             try:
+                if coord is not None:
+                    deleted_doc = self.on(cid).find_one_and_delete(
+                        filter, projection={"_id": 1}, collation=collation, hint=hint, let=let, comment=comment
+                    )
+                    if deleted_doc is not None:
+                        import hashlib
+
+                        from pymongo.results import DeleteResult as _PyMongoDeleteResult
+
+                        from pymongomulti.strategies.write import normalize_hash_key
+
+                        doc_id_hash = hashlib.sha256(
+                            normalize_hash_key(deleted_doc["_id"])
+                        ).hexdigest()
+                        coord.delete_committed_keys_for_doc(self.full_name, doc_id_hash)
+                        self.client.router.clear_cluster_full(cid)
+                        syn_res = _PyMongoDeleteResult({"n": 1}, True)
+                        raw_results[cid] = syn_res
+                        outcomes[cid] = WriteOutcome.SUCCEEDED
+                        return MultiDeleteResult(
+                            acknowledged=True,
+                            _deleted_count=1,
+                            raw_results=raw_results,
+                            outcomes=outcomes,
+                            is_partial=False,
+                        )
+                    outcomes[cid] = WriteOutcome.SUCCEEDED
+                    continue
+
                 res = self.on(cid).delete_one(
                     filter, collation=collation, hint=hint, let=let, comment=comment
                 )

@@ -174,23 +174,21 @@ def deduplicate_iter(
     if config.strategy == "last":
         # Blocking strategy: must consume the full stream to know the final occurrence.
         seen_docs: dict[bytes, Any] = {}
-        passthrough: list[Any] = []
-        for doc in docs:
+        keyed_count = 0
+        for seq, doc in enumerate(docs):
             key_bytes = extract_dedup_key_bytes(doc, config.keys, config.missing)
             if key_bytes is None:
-                passthrough.append(doc)
+                # Preserve exact stream position for missing="ignore" documents.
+                seen_docs[b"\xfe__pass__" + seq.to_bytes(8, "big")] = doc
                 continue
-            if (
-                key_bytes not in seen_docs
-                and max_keys is not None
-                and len(seen_docs) >= max_keys
-            ):
-                raise MultiMongoError(
-                    f"Deduplication strategy 'last' exceeded max_keys={max_keys}."
-                )
+            if key_bytes not in seen_docs:
+                if max_keys is not None and keyed_count >= max_keys:
+                    raise MultiMongoError(
+                        f"Deduplication strategy 'last' exceeded max_keys={max_keys}."
+                    )
+                keyed_count += 1
             seen_docs.pop(key_bytes, None)
             seen_docs[key_bytes] = doc
-        yield from passthrough
         yield from seen_docs.values()
         return
 

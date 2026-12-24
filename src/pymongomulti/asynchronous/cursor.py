@@ -351,20 +351,22 @@ class AsyncMultiCursor:
             max_keys = resolve_max_keys(cfg)
             if cfg.strategy == "last":
                 seen_docs: dict[bytes, Any] = {}
-                passthrough: list[Any] = []
+                keyed_count = 0
+                seq_num = 0
                 async for doc in stream:
                     key_bytes = extract_dedup_key_bytes(doc, cfg.keys, cfg.missing)
                     if key_bytes is None:
-                        passthrough.append(doc)
+                        seen_docs[b"\xfe__pass__" + seq_num.to_bytes(8, "big")] = doc
+                        seq_num += 1
                         continue
-                    if key_bytes not in seen_docs and max_keys is not None and len(seen_docs) >= max_keys:
-                        raise MultiMongoError(
-                            f"Deduplication strategy 'last' exceeded max_keys={max_keys}."
-                        )
+                    if key_bytes not in seen_docs:
+                        if max_keys is not None and keyed_count >= max_keys:
+                            raise MultiMongoError(
+                                f"Deduplication strategy 'last' exceeded max_keys={max_keys}."
+                            )
+                        keyed_count += 1
                     seen_docs.pop(key_bytes, None)
                     seen_docs[key_bytes] = doc
-                for doc in passthrough:
-                    yield doc
                 for doc in seen_docs.values():
                     yield doc
                 return
