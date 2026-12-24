@@ -45,7 +45,7 @@ from pymongomulti.results import (
 )
 from pymongomulti.transactions import MultiSession, SagaTransaction
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AggregationMemoryLimitError",
