@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 from pymongo.errors import DuplicateKeyError
 
-from pymongomulti import MultiMongoClient
+from pymongomulti import AsyncMultiMongoClient, MultiMongoClient
 from pymongomulti.dedup import DeduplicationConfig, deduplicate_iter
 from pymongomulti.document import TrackedDocument
 from pymongomulti.errors import MultiMongoError, UnsupportedOperationError
@@ -105,6 +105,90 @@ def test_cursor_deduplicate_before_skip_and_limit() -> None:
 
         res = list(col.find({}).deduplicate("_id").skip(1).limit(2))
         assert [d["_id"] for d in res] == [2, 3]
+
+
+def test_sync_cursor_sort_then_dedup_last_preserves_sorted_order() -> None:
+    with MultiMongoClient(
+        ["mongodb://localhost:27017/", "mongodb://localhost:27018/"]
+    ) as client:
+        col = client["db"]["col"]
+        c1_docs = [{"_id": 1, "key": "A", "rank": 1}, {"_id": 3, "key": "A", "rank": 3}]
+        c2_docs = [{"_id": 2, "key": "B", "rank": 2}]
+
+        def _make_cur(docs):
+            cur = MagicMock()
+            cur.sort.return_value = cur
+            cur.limit.return_value = cur
+            cur.__iter__ = lambda _s: iter(docs)
+            return cur
+
+        mcol1 = MagicMock(find=MagicMock(side_effect=lambda *_a, **_kw: _make_cur(c1_docs)))
+        mcol2 = MagicMock(find=MagicMock(side_effect=lambda *_a, **_kw: _make_cur(c2_docs)))
+        client._clients["cluster_1"] = MagicMock(
+            __getitem__=lambda _s, _n: MagicMock(__getitem__=lambda _s2, _n2: mcol1)
+        )
+        client._clients["cluster_2"] = MagicMock(
+            __getitem__=lambda _s, _n: MagicMock(__getitem__=lambda _s2, _n2: mcol2)
+        )
+
+        all_last = list(col.find({}).sort("rank", 1).deduplicate("key", strategy="last"))
+        assert [(d["key"], d["rank"]) for d in all_last] == [("B", 2), ("A", 3)]
+
+        first_one = list(col.find({}).sort("rank", 1).deduplicate("key", strategy="last").limit(1))
+        assert [(d["key"], d["rank"]) for d in first_one] == [("B", 2)]
+
+
+async def test_async_cursor_sort_then_dedup_last_preserves_sorted_order() -> None:
+    async with AsyncMultiMongoClient(
+        ["mongodb://localhost:27017/", "mongodb://localhost:27018/"]
+    ) as client:
+        col = client["db"]["col"]
+        c1_docs = [{"_id": 1, "key": "A", "rank": 1}, {"_id": 3, "key": "A", "rank": 3}]
+        c2_docs = [{"_id": 2, "key": "B", "rank": 2}]
+
+        class _FakeAsyncCur:
+            def __init__(self, docs):
+                self._docs = list(docs)
+                self._idx = 0
+
+            def sort(self, *_a, **_kw):
+                return self
+
+            def limit(self, *_a, **_kw):
+                return self
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if self._idx >= len(self._docs):
+                    raise StopAsyncIteration
+                item = self._docs[self._idx]
+                self._idx += 1
+                return item
+
+            async def close(self):
+                pass
+
+        mcol1 = MagicMock(find=MagicMock(side_effect=lambda *_a, **_kw: _FakeAsyncCur(c1_docs)))
+        mcol2 = MagicMock(find=MagicMock(side_effect=lambda *_a, **_kw: _FakeAsyncCur(c2_docs)))
+        client._clients["cluster_1"] = MagicMock(
+            __getitem__=lambda _s, _n: MagicMock(__getitem__=lambda _s2, _n2: mcol1)
+        )
+        client._clients["cluster_2"] = MagicMock(
+            __getitem__=lambda _s, _n: MagicMock(__getitem__=lambda _s2, _n2: mcol2)
+        )
+
+        all_last = [
+            d async for d in col.find({}).sort("rank", 1).deduplicate("key", strategy="last")
+        ]
+        assert [(d["key"], d["rank"]) for d in all_last] == [("B", 2), ("A", 3)]
+
+        first_one = [
+            d
+            async for d in col.find({}).sort("rank", 1).deduplicate("key", strategy="last").limit(1)
+        ]
+        assert [(d["key"], d["rank"]) for d in first_one] == [("B", 2)]
 
 
 def test_array_sorting_ascending_descending_and_empty() -> None:

@@ -188,6 +188,7 @@ def deduplicate_iter(
                 raise MultiMongoError(
                     f"Deduplication strategy 'last' exceeded max_keys={max_keys}."
                 )
+            seen_docs.pop(key_bytes, None)
             seen_docs[key_bytes] = doc
         yield from passthrough
         yield from seen_docs.values()

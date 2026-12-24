@@ -361,6 +361,7 @@ class AsyncMultiCursor:
                         raise MultiMongoError(
                             f"Deduplication strategy 'last' exceeded max_keys={max_keys}."
                         )
+                    seen_docs.pop(key_bytes, None)
                     seen_docs[key_bytes] = doc
                 for doc in passthrough:
                     yield doc
